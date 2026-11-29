@@ -1,6 +1,6 @@
 // ============================================================================
 // RadminUltraRD.cpp — Ultra-Low Latency Remote Desktop (Host + Client + Files)
-// Компиляция (x64 Native Tools Command Prompt for VS):
+// Компиляция (x64 Native Tools Command Prompt for VS 2022+):
 // cl.exe /O2 /Oi /EHsc /std:c++20 /utf-8 /DUNICODE /D_UNICODE C:\Users\listf\Desktop\RadminUltraRD.cpp /link /SUBSYSTEM:WINDOWS /OUT:C:\Users\listf\Desktop\RadminUltraRD.exe
 // ============================================================================
 
@@ -14,6 +14,10 @@
 #include <iphlpapi.h>
 #include <windows.h>
 #include <windowsx.h>
+#include <wincrypt.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <winsvc.h>
 #include <commdlg.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -21,6 +25,12 @@
 #include <commctrl.h>
 #include <bcrypt.h>
 #include <dwmapi.h>
+#include <avrt.h>
+#include <taskschd.h>
+
+#if __has_include(<SDL3/SDL.h>) && defined(RADMIN_ULTRA_USE_SDL3)
+#include <SDL3/SDL.h>
+#endif
 
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -41,9 +51,11 @@
 #include <iostream>
 #include <vector>
 #include <array>
+#include <deque>
 #include <string>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <atomic>
 #include <chrono>
 #include <sstream>
@@ -53,8 +65,13 @@
 #include <cmath>
 
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "mswsock.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "taskschd.lib")
+#pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -88,13 +105,33 @@ using Microsoft::WRL::ComPtr;
 
 static constexpr uint16_t  DISCOVERY_UDP_PORT  = 26999;
 static constexpr uint16_t  DEFAULT_STREAM_PORT = 27000;
+static constexpr int       SOCKET_BUFFER_4MB   = 4 * 1024 * 1024;
 static constexpr uint32_t  MAGIC_DISCOVERY     = 0x52444D4E; // 'RDMN'
 static constexpr uint32_t  MAGIC_VIDEO         = 0x56494430; // 'VID0'
+static constexpr uint32_t  MAGIC_VIDEO_PLI     = 0x56504C49; // 'VPLI'
 static constexpr uint32_t  MAGIC_CONTROL       = 0x4354524C; // 'CTRL'
+static constexpr uint32_t  MAGIC_IPC           = 0x52495043; // 'RIPC'
+static constexpr uint32_t  MAGIC_CONFIG_FILE   = 0x52444346; // 'RDCF'
 static constexpr ULONG_PTR INJECTED_SIGNATURE  = 0x52444D4E;
 static constexpr size_t    MAX_UDP_PAYLOAD     = 1340;
 static constexpr size_t    MAX_CLIPBOARD_BYTES = 16 * 1024 * 1024;
 static constexpr size_t    FILE_CHUNK_SIZE     = 64 * 1024;  // 64 КБ чанки
+
+static constexpr const wchar_t* IPC_PIPE_NAME      = L"\\\\.\\pipe\\RadminUltraRD_IPC";
+static constexpr const wchar_t* SERVICE_INTERNAL_W = L"RadminUltraRDService";
+static constexpr const wchar_t* SERVICE_DISPLAY_W  = L"Radmin Ultra RD Low-Latency Host";
+
+enum VideoFrameFlags : uint8_t {
+    VID_FLAG_KEYFRAME = 0x01,
+    VID_FLAG_HEVC     = 0x02
+};
+
+enum IpcCommandType : uint8_t {
+    IPC_CMD_QUERY_STATUS  = 1,
+    IPC_CMD_START_HOST    = 2,
+    IPC_CMD_STOP_HOST     = 3,
+    IPC_CMD_RELOAD_CONFIG = 4
+};
 
 enum ControlMsgType : uint8_t {
     CTRL_AUTH_CHALLENGE   = 1,
@@ -220,6 +257,46 @@ struct FileChunkHeaderPayload {
 struct FileEndPayload {
     uint32_t transferId;
     uint8_t  status;
+};
+
+struct UdpPliPacket {
+    uint32_t magic;
+    uint64_t sessionToken;
+    uint32_t lastFrameId;
+};
+
+struct IpcRequestPacket {
+    uint32_t magic;
+    uint8_t  command;
+    wchar_t  sessionPassword[128];
+};
+
+struct IpcResponsePacket {
+    uint32_t magic;
+    uint8_t  ok;
+    uint8_t  hostRunning;
+    uint8_t  clientAuthorized;
+    uint16_t serverPort;
+    uint32_t srvFps;
+    uint32_t srvEncodeUs;
+    uint32_t srvClientDecodeUs;
+    uint32_t srvRttUs;
+    char     radminIp[32];
+    char     connectedClientIp[32];
+    wchar_t  message[128];
+};
+
+struct PersistentAppConfig {
+    uint32_t magic = MAGIC_CONFIG_FILE;
+    uint32_t version = 2;
+    wchar_t  serverName[64] = L"Radmin-PC";
+    uint16_t serverPort = DEFAULT_STREAM_PORT;
+    uint8_t  autoMinimize = 0;
+    uint8_t  autoStartWithWindows = 0;
+    uint8_t  preferHevc = 0;
+    char     viewerPassword[128] = {};
+    uint8_t  controlSalt[32] = {};
+    uint8_t  controlHash[32] = {};
 };
 #pragma pack(pop)
 
@@ -361,6 +438,125 @@ public:
             offset += chunk;
         }
     }
+
+    static bool ComputeSaltedPasswordHash(const wchar_t* pwd, size_t charCount,
+                                          const uint8_t salt[32], uint8_t outHash[32]) {
+        if (!pwd || charCount == 0) return false;
+        std::vector<uint8_t> material(charCount * sizeof(wchar_t) + 32);
+        memcpy(material.data(), pwd, charCount * sizeof(wchar_t));
+        memcpy(material.data() + charCount * sizeof(wchar_t), salt, 32);
+        bool ok = ComputeSHA256(material.data(), material.size(), outHash);
+        SecureZeroMemory(material.data(), material.size());
+        return ok;
+    }
+};
+
+// ============================================================================
+// ХРАНИЛИЩЕ КОНФИГУРАЦИИ CONFIG.DAT (WINDOWS DPAPI CRYPTPROTECTDATA)
+// ============================================================================
+class DpapiConfigStore {
+public:
+    static std::wstring GetExecutablePath() {
+        wchar_t buf[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        return buf;
+    }
+
+    static std::wstring GetPrimaryConfigPath() {
+        std::wstring exe = GetExecutablePath();
+        size_t pos = exe.find_last_of(L"\\/");
+        std::wstring dir = (pos != std::wstring::npos) ? exe.substr(0, pos) : L".";
+        return dir + L"\\config.dat";
+    }
+
+    static std::wstring GetSharedConfigPath() {
+        wchar_t commonAppData[MAX_PATH] = {};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, commonAppData))) {
+            std::wstring dir = std::wstring(commonAppData) + L"\\RadminUltraRD";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            return dir + L"\\config.dat";
+        }
+        return GetPrimaryConfigPath();
+    }
+
+    static bool ConfigExists() {
+        DWORD attr1 = GetFileAttributesW(GetPrimaryConfigPath().c_str());
+        if (attr1 != INVALID_FILE_ATTRIBUTES && !(attr1 & FILE_ATTRIBUTE_DIRECTORY)) return true;
+        DWORD attr2 = GetFileAttributesW(GetSharedConfigPath().c_str());
+        return (attr2 != INVALID_FILE_ATTRIBUTES && !(attr2 & FILE_ATTRIBUTE_DIRECTORY));
+    }
+
+    static bool Save(const PersistentAppConfig& cfg) {
+        static const uint8_t kAppEntropy[16] = {
+            0x52, 0x41, 0x44, 0x4D, 0x49, 0x4E, 0x5F, 0x55,
+            0x4C, 0x54, 0x52, 0x41, 0x5F, 0x43, 0x46, 0x47
+        };
+        DATA_BLOB inBlob = { (DWORD)sizeof(PersistentAppConfig), (BYTE*)const_cast<PersistentAppConfig*>(&cfg) };
+        DATA_BLOB entBlob = { (DWORD)sizeof(kAppEntropy), (BYTE*)const_cast<uint8_t*>(kAppEntropy) };
+        DATA_BLOB outBlob = {};
+
+        if (!CryptProtectData(&inBlob, L"RadminUltraRD_Config", &entBlob, nullptr, nullptr,
+                              CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+            if (!CryptProtectData(&inBlob, L"RadminUltraRD_Config", &entBlob, nullptr, nullptr,
+                                  CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+                return false;
+            }
+        }
+
+        auto WriteBlobToFile = [&](const std::wstring& path) -> bool {
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+            DWORD written = 0;
+            bool ok = WriteFile(h, outBlob.pbData, outBlob.cbData, &written, nullptr) && written == outBlob.cbData;
+            CloseHandle(h);
+            return ok;
+        };
+
+        bool okPrimary = WriteBlobToFile(GetPrimaryConfigPath());
+        bool okShared  = WriteBlobToFile(GetSharedConfigPath());
+        LocalFree(outBlob.pbData);
+        return okPrimary || okShared;
+    }
+
+    static bool Load(PersistentAppConfig& outCfg) {
+        auto TryLoadFromPath = [&](const std::wstring& path) -> bool {
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+            DWORD sz = GetFileSize(h, nullptr);
+            if (sz == 0 || sz > 65536) { CloseHandle(h); return false; }
+            std::vector<uint8_t> enc(sz);
+            DWORD rd = 0;
+            bool readOk = ReadFile(h, enc.data(), sz, &rd, nullptr) && rd == sz;
+            CloseHandle(h);
+            if (!readOk) return false;
+
+            static const uint8_t kAppEntropy[16] = {
+                0x52, 0x41, 0x44, 0x4D, 0x49, 0x4E, 0x5F, 0x55,
+                0x4C, 0x54, 0x52, 0x41, 0x5F, 0x43, 0x46, 0x47
+            };
+            DATA_BLOB inBlob = { (DWORD)enc.size(), enc.data() };
+            DATA_BLOB entBlob = { (DWORD)sizeof(kAppEntropy), (BYTE*)const_cast<uint8_t*>(kAppEntropy) };
+            DATA_BLOB decBlob = {};
+
+            if (!CryptUnprotectData(&inBlob, nullptr, &entBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &decBlob)) {
+                return false;
+            }
+            bool valid = false;
+            if (decBlob.cbData == sizeof(PersistentAppConfig)) {
+                const auto* parsed = reinterpret_cast<const PersistentAppConfig*>(decBlob.pbData);
+                if (parsed->magic == MAGIC_CONFIG_FILE && parsed->version == 2) {
+                    outCfg = *parsed;
+                    valid = true;
+                }
+            }
+            SecureZeroMemory(decBlob.pbData, decBlob.cbData);
+            LocalFree(decBlob.pbData);
+            return valid;
+        };
+
+        if (TryLoadFromPath(GetPrimaryConfigPath())) return true;
+        return TryLoadFromPath(GetSharedConfigPath());
+    }
 };
 
 static std::string DetectRadminVpnIP(std::vector<std::string>* outBroadcastAddrs = nullptr) {
@@ -410,14 +606,54 @@ static std::string DetectRadminVpnIP(std::vector<std::string>* outBroadcastAddrs
     return radminIp.empty() ? fallbackLanIp : radminIp;
 }
 
+static void DisableUdpConnReset(SOCKET udpSock) {
+    if (udpSock == INVALID_SOCKET) return;
+    BOOL bNewBehavior = FALSE;
+    DWORD dwBytesReturned = 0;
+    WSAIoctl(udpSock, SIO_UDP_CONNRESET, &bNewBehavior, sizeof(bNewBehavior),
+             nullptr, 0, &dwBytesReturned, nullptr, nullptr);
+}
+
+static void ConfigureLowLatencySocket(SOCKET s, bool isTcp, bool nonBlocking = true) {
+    if (s == INVALID_SOCKET) return;
+    int bufSize = SOCKET_BUFFER_4MB;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
+    if (isTcp) {
+        BOOL noDelay = TRUE;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+    } else {
+        DisableUdpConnReset(s);
+    }
+    if (nonBlocking) {
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+    }
+}
+
+static bool WaitSocketReady(SOCKET s, bool forWrite, int timeoutMs = 15000) {
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(s, &set);
+    timeval tv = { timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+    int res = forWrite ? select(0, nullptr, &set, nullptr, &tv)
+                       : select(0, &set, nullptr, nullptr, &tv);
+    return res > 0;
+}
+
 static bool SendAllTcp(SOCKET s, const void* data, size_t len) {
     if (s == INVALID_SOCKET) return false;
     const char* ptr = static_cast<const char*>(data);
     size_t total = 0;
     while (total < len) {
         int sent = send(s, ptr + total, (int)(len - total), 0);
-        if (sent <= 0) return false;
-        total += sent;
+        if (sent > 0) {
+            total += (size_t)sent;
+        } else if (sent == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+            if (!WaitSocketReady(s, true, 10000)) return false;
+        } else {
+            return false;
+        }
     }
     return true;
 }
@@ -428,19 +664,115 @@ static bool RecvAllTcp(SOCKET s, void* data, size_t len) {
     size_t total = 0;
     while (total < len) {
         int rcvd = recv(s, ptr + total, (int)(len - total), 0);
-        if (rcvd <= 0) return false;
-        total += rcvd;
+        if (rcvd > 0) {
+            total += (size_t)rcvd;
+        } else if (rcvd == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+            if (!WaitSocketReady(s, false, 60000)) return false;
+        } else {
+            return false;
+        }
     }
     return true;
 }
 
-static void DisableUdpConnReset(SOCKET udpSock) {
-    if (udpSock == INVALID_SOCKET) return;
-    BOOL bNewBehavior = FALSE;
-    DWORD dwBytesReturned = 0;
-    WSAIoctl(udpSock, SIO_UDP_CONNRESET, &bNewBehavior, sizeof(bNewBehavior),
-             nullptr, 0, &dwBytesReturned, nullptr, nullptr);
-}
+// ============================================================================
+// УПРАВЛЕНИЕ СЛУЖБОЙ WINDOWS (SCM AUTO-START + FAILURE RECOVERY)
+// ============================================================================
+class ServiceManagerHelper {
+public:
+    static bool IsProcessElevated() {
+        BOOL isAdmin = FALSE;
+        PSID adminGroup = nullptr;
+        SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+        if (AllocateAndInitializeSid(&ntAuthority, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                     DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminGroup)) {
+            CheckTokenMembership(nullptr, adminGroup, &isAdmin);
+            FreeSid(adminGroup);
+        }
+        return isAdmin != FALSE;
+    }
+
+    static bool ConfigureServiceInScm(bool autoStart) {
+        SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+        if (!hScm) return false;
+
+        std::wstring exePath = DpapiConfigStore::GetExecutablePath();
+        std::wstring binCmd = L"\"" + exePath + L"\" --service";
+        DWORD startType = autoStart ? SERVICE_AUTO_START : SERVICE_DEMAND_START;
+
+        SC_HANDLE hSvc = OpenServiceW(hScm, SERVICE_INTERNAL_W,
+                                      SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_QUERY_STATUS);
+        if (!hSvc) {
+            hSvc = CreateServiceW(
+                hScm,
+                SERVICE_INTERNAL_W,
+                SERVICE_DISPLAY_W,
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                startType,
+                SERVICE_ERROR_NORMAL,
+                binCmd.c_str(),
+                nullptr, nullptr, nullptr, nullptr, nullptr);
+        } else {
+            ChangeServiceConfigW(
+                hSvc,
+                SERVICE_WIN32_OWN_PROCESS,
+                startType,
+                SERVICE_ERROR_NORMAL,
+                binCmd.c_str(),
+                nullptr, nullptr, nullptr, nullptr, nullptr,
+                SERVICE_DISPLAY_W);
+        }
+
+        if (!hSvc) {
+            CloseServiceHandle(hScm);
+            return false;
+        }
+
+        // Настройка автоматического перезапуска службы при непредвиденном сбое (SERVICE_CONFIG_FAILURE_ACTIONS)
+        SC_ACTION recoveryActions[3] = {
+            { SC_ACTION_RESTART, 1000 },
+            { SC_ACTION_RESTART, 1000 },
+            { SC_ACTION_RESTART, 2000 }
+        };
+        SERVICE_FAILURE_ACTIONSW sfa = {};
+        sfa.dwResetPeriod = 86400;
+        sfa.cActions = 3;
+        sfa.lpsaActions = recoveryActions;
+        ChangeServiceConfig2W(hSvc, SERVICE_CONFIG_FAILURE_ACTIONS, &sfa);
+
+        SERVICE_FAILURE_ACTIONS_FLAG sfaFlag = {};
+        sfaFlag.fFailureActionsOnNonCrashFailures = TRUE;
+        ChangeServiceConfig2W(hSvc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &sfaFlag);
+
+        CloseServiceHandle(hSvc);
+        CloseServiceHandle(hScm);
+        return true;
+    }
+
+    static bool ApplyServiceStartupMode(bool autoStart, HWND ownerHwnd) {
+        if (IsProcessElevated()) {
+            return ConfigureServiceInScm(autoStart);
+        }
+        std::wstring exePath = DpapiConfigStore::GetExecutablePath();
+        std::wstring params = autoStart ? L"--configure-service auto" : L"--configure-service demand";
+        SHELLEXECUTEINFOW sei = { sizeof(sei) };
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.hwnd = ownerHwnd;
+        sei.lpVerb = L"runas";
+        sei.lpFile = exePath.c_str();
+        sei.lpParameters = params.c_str();
+        sei.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&sei)) return false;
+        DWORD exitCode = 1;
+        if (sei.hProcess) {
+            WaitForSingleObject(sei.hProcess, 10000);
+            GetExitCodeProcess(sei.hProcess, &exitCode);
+            CloseHandle(sei.hProcess);
+        }
+        return exitCode == 0;
+    }
+};
 
 // ============================================================================
 // ПРИЁМНИК ФАЙЛОВ (СОХРАНЕНИЕ НА РАБОЧИЙ СТОЛ С ПРОГРЕССОМ)
@@ -549,10 +881,12 @@ private:
 };
 
 // ============================================================================
-// ЗАХВАТ ЭКРАНА DXGI DESKTOP DUPLICATION + GPU VIDEO PROCESSOR
+// ЗАХВАТ ЭКРАНА DXGI DESKTOP DUPLICATION (ZERO-COPY GPU VRAM -> NV12)
 // ============================================================================
 class DxgiScreenCapturer {
 public:
+    static constexpr size_t SURFACE_RING_COUNT = 3;
+
     bool Initialize(uint32_t maxEncodeWidth = 1920, uint32_t maxEncodeHeight = 1080) {
         Shutdown();
         m_maxEncodeW = maxEncodeWidth;
@@ -583,37 +917,51 @@ public:
         ComPtr<ID3D10Multithread> mt;
         if (SUCCEEDED(m_device.As(&mt))) mt->SetMultithreadProtected(TRUE);
 
+        ComPtr<IDXGIDevice1> dxgiDev1;
+        if (SUCCEEDED(m_device.As(&dxgiDev1))) {
+            dxgiDev1->SetMaximumFrameLatency(1);
+            dxgiDev1->SetGPUThreadPriority(7);
+        }
+
+        if (SUCCEEDED(MFCreateDXGIDeviceManager(&m_dxgiResetToken, &m_dxgiManager))) {
+            m_dxgiManager->ResetDevice(m_device.Get(), m_dxgiResetToken);
+        }
+
         if (!InitDuplication()) return false;
         m_vpReady = InitVideoProcessor();
-        return true;
+        return m_vpReady;
     }
 
     void Shutdown() {
         m_dupl.Reset();
+        for (auto& v : m_nv12OutViews) v.Reset();
+        for (auto& t : m_nv12GpuRing) t.Reset();
+        m_cachedInView.Reset();
         m_videoProc.Reset();
         m_videoEnum.Reset();
         m_videoContext.Reset();
         m_videoDevice.Reset();
-        m_nv12GpuTex.Reset();
-        m_nv12StagingTex.Reset();
-        m_bgraStagingTex.Reset();
         m_cachedDesktopTex.Reset();
+        m_dxgiManager.Reset();
         m_context.Reset();
         m_device.Reset();
+        m_dxgiResetToken = 0;
         m_hasCachedFrame = false;
         m_vpReady = false;
     }
 
-    bool CaptureToNv12(std::vector<uint8_t>& outNv12, uint32_t& outWidth, uint32_t& outHeight, bool forceEvenOnTimeout) {
+    bool CaptureGpuNv12(ComPtr<ID3D11Texture2D>& outNv12GpuTex, uint32_t& outWidth, uint32_t& outHeight, bool forceEvenOnTimeout) {
+        outNv12GpuTex.Reset();
         if (!m_device && !Initialize(m_maxEncodeW, m_maxEncodeH)) return false;
         if (!m_dupl) {
             if (!InitDuplication()) return false;
             m_vpReady = InitVideoProcessor();
         }
+        if (!m_vpReady) return false;
 
         DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
         ComPtr<IDXGIResource> desktopRes;
-        UINT timeoutMs = (!m_hasCachedFrame) ? 80 : 6;
+        UINT timeoutMs = (!m_hasCachedFrame) ? 50 : 4;
         HRESULT hr = m_dupl->AcquireNextFrame(timeoutMs, &frameInfo, &desktopRes);
 
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
@@ -625,21 +973,37 @@ public:
         } else if (FAILED(hr)) {
             return false;
         } else {
-            ComPtr<ID3D11Texture2D> frameTex;
-            if (SUCCEEDED(desktopRes.As(&frameTex))) {
-                m_context->CopyResource(m_cachedDesktopTex.Get(), frameTex.Get());
-                m_hasCachedFrame = true;
+            // Пропуск дублирующихся кадров при DXGI AccumulatedFrames == 0 (адаптивный frame pacing)
+            if (frameInfo.AccumulatedFrames == 0) {
+                m_dupl->ReleaseFrame();
+                if (m_hasCachedFrame && !forceEvenOnTimeout) {
+                    return false;
+                }
+            } else {
+                ComPtr<ID3D11Texture2D> frameTex;
+                if (SUCCEEDED(desktopRes.As(&frameTex))) {
+                    m_context->CopyResource(m_cachedDesktopTex.Get(), frameTex.Get());
+                    m_hasCachedFrame = true;
+                }
+                m_dupl->ReleaseFrame();
             }
-            m_dupl->ReleaseFrame();
         }
 
         if (!m_hasCachedFrame) return false;
         outWidth = m_encodeWidth;
         outHeight = m_encodeHeight;
 
-        if (m_vpReady && ConvertViaGpuVideoProcessor(outNv12)) return true;
-        return ConvertViaStagingFallback(outNv12);
+        size_t slot = m_ringIndex;
+        m_ringIndex = (m_ringIndex + 1) % SURFACE_RING_COUNT;
+        if (!ConvertOnGpuToSlot(slot)) return false;
+
+        outNv12GpuTex = m_nv12GpuRing[slot];
+        return outNv12GpuTex != nullptr;
     }
+
+    IMFDXGIDeviceManager* GetDxgiDeviceManager() const { return m_dxgiManager.Get(); }
+    ID3D11Device*         GetDevice()            const { return m_device.Get(); }
+    ID3D11DeviceContext*  GetContext()           const { return m_context.Get(); }
 
 private:
     void SeedInitialDesktopTexture() {
@@ -668,18 +1032,8 @@ private:
         if (hScreen) ReleaseDC(nullptr, hScreen);
     }
 
-    bool ConvertViaGpuVideoProcessor(std::vector<uint8_t>& outNv12) {
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inViewDesc = {};
-        inViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        ComPtr<ID3D11VideoProcessorInputView> inView;
-        if (FAILED(m_videoDevice->CreateVideoProcessorInputView(m_cachedDesktopTex.Get(), m_videoEnum.Get(), &inViewDesc, &inView)))
-            return false;
-
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outViewDesc = {};
-        outViewDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        ComPtr<ID3D11VideoProcessorOutputView> outView;
-        if (FAILED(m_videoDevice->CreateVideoProcessorOutputView(m_nv12GpuTex.Get(), m_videoEnum.Get(), &outViewDesc, &outView)))
-            return false;
+    bool ConvertOnGpuToSlot(size_t slot) {
+        if (!m_cachedInView || !m_nv12OutViews[slot]) return false;
 
         RECT srcRect = { 0, 0, (LONG)m_desktopWidth, (LONG)m_desktopHeight };
         RECT dstRect = { 0, 0, (LONG)m_encodeWidth, (LONG)m_encodeHeight };
@@ -689,80 +1043,11 @@ private:
 
         D3D11_VIDEO_PROCESSOR_STREAM stream = {};
         stream.Enable = TRUE;
-        stream.pInputSurface = inView.Get();
-        if (FAILED(m_videoContext->VideoProcessorBlt(m_videoProc.Get(), outView.Get(), 0, 1, &stream)))
+        stream.pInputSurface = m_cachedInView.Get();
+        if (FAILED(m_videoContext->VideoProcessorBlt(m_videoProc.Get(), m_nv12OutViews[slot].Get(), 0, 1, &stream)))
             return false;
 
-        m_context->CopyResource(m_nv12StagingTex.Get(), m_nv12GpuTex.Get());
-
-        D3D11_MAPPED_SUBRESOURCE mapped = {};
-        if (FAILED(m_context->Map(m_nv12StagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
-            return false;
-
-        size_t ySize = (size_t)m_encodeWidth * m_encodeHeight;
-        size_t uvSize = ySize / 2;
-        outNv12.resize(ySize + uvSize);
-
-        const uint8_t* srcY = static_cast<const uint8_t*>(mapped.pData);
-        const uint8_t* srcUV = srcY + (size_t)mapped.RowPitch * m_encodeHeight;
-        uint8_t* dstY = outNv12.data();
-        uint8_t* dstUV = dstY + ySize;
-
-        if (mapped.RowPitch == m_encodeWidth) {
-            memcpy(dstY, srcY, ySize);
-            memcpy(dstUV, srcUV, uvSize);
-        } else {
-            for (uint32_t y = 0; y < m_encodeHeight; ++y)
-                memcpy(dstY + (size_t)y * m_encodeWidth, srcY + (size_t)y * mapped.RowPitch, m_encodeWidth);
-            for (uint32_t y = 0; y < m_encodeHeight / 2; ++y)
-                memcpy(dstUV + (size_t)y * m_encodeWidth, srcUV + (size_t)y * mapped.RowPitch, m_encodeWidth);
-        }
-
-        m_context->Unmap(m_nv12StagingTex.Get(), 0);
-        return true;
-    }
-
-    bool ConvertViaStagingFallback(std::vector<uint8_t>& outNv12) {
-        if (!m_bgraStagingTex) return false;
-        m_context->CopyResource(m_bgraStagingTex.Get(), m_cachedDesktopTex.Get());
-
-        D3D11_MAPPED_SUBRESOURCE mapped = {};
-        if (FAILED(m_context->Map(m_bgraStagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
-
-        size_t ySize = (size_t)m_encodeWidth * m_encodeHeight;
-        outNv12.resize(ySize + ySize / 2);
-        uint8_t* dstY = outNv12.data();
-        uint8_t* dstUV = dstY + ySize;
-
-        const uint8_t* srcBase = static_cast<const uint8_t*>(mapped.pData);
-        for (uint32_t y = 0; y < m_encodeHeight; ++y) {
-            uint32_t sy0 = (y * m_desktopHeight) / m_encodeHeight;
-            uint32_t sy1 = std::min<uint32_t>(m_desktopHeight - 1, sy0 + 1);
-            const uint8_t* row0 = srcBase + (size_t)sy0 * mapped.RowPitch;
-            const uint8_t* row1 = srcBase + (size_t)sy1 * mapped.RowPitch;
-            uint8_t* yOut = dstY + (size_t)y * m_encodeWidth;
-            uint8_t* uvOut = dstUV + (size_t)(y / 2) * m_encodeWidth;
-
-            for (uint32_t x = 0; x < m_encodeWidth; ++x) {
-                uint32_t sx0 = (x * m_desktopWidth) / m_encodeWidth;
-                uint32_t sx1 = std::min<uint32_t>(m_desktopWidth - 1, sx0 + 1);
-                const uint8_t* p00 = row0 + sx0 * 4;
-                const uint8_t* p01 = row0 + sx1 * 4;
-                const uint8_t* p10 = row1 + sx0 * 4;
-                const uint8_t* p11 = row1 + sx1 * 4;
-
-                int b = (p00[0] + p01[0] + p10[0] + p11[0]) >> 2;
-                int g = (p00[1] + p01[1] + p10[1] + p11[1]) >> 2;
-                int r = (p00[2] + p01[2] + p10[2] + p11[2]) >> 2;
-
-                yOut[x] = (uint8_t)std::clamp(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16, 0, 255);
-                if ((y & 1) == 0 && (x & 1) == 0) {
-                    uvOut[x]     = (uint8_t)std::clamp(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128, 0, 255);
-                    uvOut[x + 1] = (uint8_t)std::clamp(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128, 0, 255);
-                }
-            }
-        }
-        m_context->Unmap(m_bgraStagingTex.Get(), 0);
+        m_context->Flush();
         return true;
     }
 
@@ -802,21 +1087,19 @@ private:
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags = 0; // Строго в GPU VRAM, без CPU staging
         desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &m_cachedDesktopTex))) {
             desc.BindFlags = D3D11_BIND_RENDER_TARGET;
             if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &m_cachedDesktopTex))) return false;
         }
-
-        D3D11_TEXTURE2D_DESC stgDesc = desc;
-        stgDesc.Usage = D3D11_USAGE_STAGING;
-        stgDesc.BindFlags = 0;
-        stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        m_device->CreateTexture2D(&stgDesc, nullptr, &m_bgraStagingTex);
         return true;
     }
 
     bool InitVideoProcessor() {
+        for (auto& v : m_nv12OutViews) v.Reset();
+        for (auto& t : m_nv12GpuRing) t.Reset();
+        m_cachedInView.Reset();
         m_videoProc.Reset();
         m_videoEnum.Reset();
         m_videoContext.Reset();
@@ -829,11 +1112,16 @@ private:
         contentDesc.InputHeight = m_desktopHeight;
         contentDesc.OutputWidth = m_encodeWidth;
         contentDesc.OutputHeight = m_encodeHeight;
-        contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+        contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
 
         if (FAILED(m_videoDevice->CreateVideoProcessorEnumerator(&contentDesc, &m_videoEnum))) return false;
         if (FAILED(m_videoDevice->CreateVideoProcessor(m_videoEnum.Get(), 0, &m_videoProc))) return false;
         m_videoContext->VideoProcessorSetStreamAutoProcessingMode(m_videoProc.Get(), 0, FALSE);
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inViewDesc = {};
+        inViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        if (FAILED(m_videoDevice->CreateVideoProcessorInputView(m_cachedDesktopTex.Get(), m_videoEnum.Get(), &inViewDesc, &m_cachedInView)))
+            return false;
 
         D3D11_TEXTURE2D_DESC nv12Desc = {};
         nv12Desc.Width = m_encodeWidth;
@@ -843,26 +1131,41 @@ private:
         nv12Desc.Format = DXGI_FORMAT_NV12;
         nv12Desc.SampleDesc.Count = 1;
         nv12Desc.Usage = D3D11_USAGE_DEFAULT;
-        nv12Desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-        if (FAILED(m_device->CreateTexture2D(&nv12Desc, nullptr, &m_nv12GpuTex))) return false;
+        nv12Desc.CPUAccessFlags = 0; // Zero-Copy VRAM texture для MFCreateDXGISurfaceBuffer
 
-        nv12Desc.Usage = D3D11_USAGE_STAGING;
-        nv12Desc.BindFlags = 0;
-        nv12Desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        return SUCCEEDED(m_device->CreateTexture2D(&nv12Desc, nullptr, &m_nv12StagingTex));
+        for (size_t i = 0; i < SURFACE_RING_COUNT; ++i) {
+            nv12Desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER;
+            if (FAILED(m_device->CreateTexture2D(&nv12Desc, nullptr, &m_nv12GpuRing[i]))) {
+                nv12Desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                if (FAILED(m_device->CreateTexture2D(&nv12Desc, nullptr, &m_nv12GpuRing[i]))) {
+                    nv12Desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+                    if (FAILED(m_device->CreateTexture2D(&nv12Desc, nullptr, &m_nv12GpuRing[i])))
+                        return false;
+                }
+            }
+
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outViewDesc = {};
+            outViewDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            if (FAILED(m_videoDevice->CreateVideoProcessorOutputView(m_nv12GpuRing[i].Get(), m_videoEnum.Get(), &outViewDesc, &m_nv12OutViews[i])))
+                return false;
+        }
+        return true;
     }
 
     ComPtr<ID3D11Device>                    m_device;
     ComPtr<ID3D11DeviceContext>             m_context;
+    ComPtr<IMFDXGIDeviceManager>            m_dxgiManager;
+    UINT                                    m_dxgiResetToken = 0;
     ComPtr<IDXGIOutputDuplication>          m_dupl;
     ComPtr<ID3D11VideoDevice>               m_videoDevice;
     ComPtr<ID3D11VideoContext>              m_videoContext;
     ComPtr<ID3D11VideoProcessorEnumerator>  m_videoEnum;
     ComPtr<ID3D11VideoProcessor>            m_videoProc;
     ComPtr<ID3D11Texture2D>                 m_cachedDesktopTex;
-    ComPtr<ID3D11Texture2D>                 m_bgraStagingTex;
-    ComPtr<ID3D11Texture2D>                 m_nv12GpuTex;
-    ComPtr<ID3D11Texture2D>                 m_nv12StagingTex;
+    ComPtr<ID3D11VideoProcessorInputView>   m_cachedInView;
+    std::array<ComPtr<ID3D11Texture2D>, SURFACE_RING_COUNT>                m_nv12GpuRing;
+    std::array<ComPtr<ID3D11VideoProcessorOutputView>, SURFACE_RING_COUNT> m_nv12OutViews;
+    size_t   m_ringIndex = 0;
 
     RECT     m_desktopRect = {};
     uint32_t m_desktopWidth = 1920, m_desktopHeight = 1080;
@@ -873,72 +1176,44 @@ private:
 };
 
 // ============================================================================
-// КОДИРОВЩИК И ДЕКОДЕР H.264 MEDIA FOUNDATION
+// АППАРАТНЫЙ ZERO-COPY КОДИРОВЩИК И ДЕКОДЕР H.264 / HEVC MEDIA FOUNDATION
 // ============================================================================
 class LowLatencyH264Encoder {
 public:
-    bool Initialize(uint32_t width, uint32_t height, uint32_t fps = 60) {
-        m_encoder.Reset();
+    ~LowLatencyH264Encoder() { Shutdown(); }
+
+    void Shutdown() {
+        if (m_encoder) {
+            m_encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            m_encoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+        }
+        m_eventGen.Reset();
         m_codecApi.Reset();
+        m_encoder.Reset();
+        m_fallbackStagingTex.Reset();
         m_spsPpsHeader.clear();
+        m_isAsyncMft = false;
+        m_isHardwareMft = false;
+        m_useHevc = false;
+        m_needInputCount = 0;
+    }
+
+    bool Initialize(uint32_t width, uint32_t height, uint32_t fps, IMFDXGIDeviceManager* dxgiManager, bool preferHevc = false) {
+        Shutdown();
         m_width = width;
         m_height = height;
         m_fps = fps;
+        m_pts = 0;
 
-        if (FAILED(CoCreateInstance(CLSID_CMSH264EncoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_encoder))))
-            return false;
-
-        if (SUCCEEDED(m_encoder.As(&m_codecApi))) {
-            VARIANT var = {};
-            var.vt = VT_BOOL;
-            var.boolVal = VARIANT_TRUE;
-            m_codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &var);
-
-            VariantInit(&var);
-            var.vt = VT_UI4;
-            var.ulVal = 0;
-            m_codecApi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var);
-            var.ulVal = eAVEncCommonRateControlMode_CBR;
-            m_codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var);
-            var.ulVal = 10000000;
-            m_codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var);
-            var.ulVal = 0;
-            m_codecApi->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &var);
-            var.ulVal = fps * 3;
-            m_codecApi->SetValue(&CODECAPI_AVEncMPVGOPSize, &var);
+        // 1. Попытка инициализации аппаратного MFT (H.264 или HEVC) с Zero-Copy D3D11
+        if (preferHevc && TryInitTransform(width, height, fps, dxgiManager, true, true)) {
+            return true;
         }
-
-        ComPtr<IMFMediaType> outType;
-        MFCreateMediaType(&outType);
-        outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        outType->SetUINT32(MF_MT_AVG_BITRATE, 10000000);
-        outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
-        MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, width, height);
-        MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, fps, 1);
-        MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-
-        if (FAILED(m_encoder->SetOutputType(0, outType.Get(), 0))) {
-            outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
-            if (FAILED(m_encoder->SetOutputType(0, outType.Get(), 0))) return false;
+        if (TryInitTransform(width, height, fps, dxgiManager, false, true)) {
+            return true;
         }
-
-        ComPtr<IMFMediaType> inType;
-        MFCreateMediaType(&inType);
-        inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, width, height);
-        MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, fps, 1);
-        MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-
-        if (FAILED(m_encoder->SetInputType(0, inType.Get(), 0))) return false;
-        UpdateSequenceHeaderCache();
-
-        m_encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-        m_encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-        return true;
+        // 2. Программный fallback (на случай виртуального адаптера без аппаратного MFT)
+        return TryInitTransform(width, height, fps, nullptr, false, false);
     }
 
     void ForceKeyFrame() {
@@ -950,90 +1225,355 @@ public:
         }
     }
 
-    bool EncodeFrame(const std::vector<uint8_t>& nv12Data, std::vector<uint8_t>& outBitStream, bool& outIsKeyFrame) {
+    bool EncodeGpuFrame(ID3D11Texture2D* nv12GpuTex, ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                        std::vector<uint8_t>& outBitStream, bool& outIsKeyFrame) {
         outBitStream.clear();
         outIsKeyFrame = false;
-        if (!m_encoder) return false;
+        if (!m_encoder || !nv12GpuTex) return false;
 
         ComPtr<IMFMediaBuffer> inBuf;
-        if (FAILED(MFCreateMemoryBuffer((DWORD)nv12Data.size(), &inBuf))) return false;
-        BYTE* dst = nullptr;
-        if (FAILED(inBuf->Lock(&dst, nullptr, nullptr))) return false;
-        memcpy(dst, nv12Data.data(), nv12Data.size());
-        inBuf->Unlock();
-        inBuf->SetCurrentLength((DWORD)nv12Data.size());
+        if (m_isHardwareMft) {
+            // Zero-Copy: передаём ID3D11Texture2D напрямую в IMFSample через MFCreateDXGISurfaceBuffer
+            if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12GpuTex, 0, FALSE, &inBuf))) {
+                return false;
+            }
+            ComPtr<IMF2DBuffer> buf2D;
+            DWORD cbLen = 0;
+            if (SUCCEEDED(inBuf.As(&buf2D)) && SUCCEEDED(buf2D->GetContiguousLength(&cbLen)) && cbLen > 0) {
+                inBuf->SetCurrentLength(cbLen);
+            } else {
+                inBuf->SetCurrentLength((m_width * m_height * 3) / 2);
+            }
+        } else {
+            // Fallback только при отсутствии аппаратного MFT
+            if (!BuildSoftwareFallbackBuffer(nv12GpuTex, dev, ctx, inBuf)) return false;
+        }
 
         ComPtr<IMFSample> inSample;
-        MFCreateSample(&inSample);
+        if (FAILED(MFCreateSample(&inSample))) return false;
         inSample->AddBuffer(inBuf.Get());
-        int64_t duration = 10000000LL / m_fps;
+        int64_t duration = 10000000LL / std::max<uint32_t>(1, m_fps);
         inSample->SetSampleTime(m_pts);
         inSample->SetSampleDuration(duration);
         m_pts += duration;
 
-        if (FAILED(m_encoder->ProcessInput(0, inSample.Get(), 0))) return false;
-
-        while (true) {
-            MFT_OUTPUT_STREAM_INFO streamInfo = {};
-            m_encoder->GetOutputStreamInfo(0, &streamInfo);
-            ComPtr<IMFSample> outSample;
-            ComPtr<IMFMediaBuffer> outBuf;
-            if (!(streamInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
-                MFCreateMemoryBuffer(streamInfo.cbSize ? streamInfo.cbSize : (m_width * m_height), &outBuf);
-                MFCreateSample(&outSample);
-                outSample->AddBuffer(outBuf.Get());
+        if (m_isAsyncMft && m_eventGen) {
+            uint64_t waitStart = NowMicros();
+            while (m_needInputCount == 0 && (NowMicros() - waitStart) < 50000ULL) {
+                if (!PumpAsyncEvents(outBitStream, outIsKeyFrame)) MicroSpinWait(60);
             }
+            if (m_needInputCount == 0) return false;
 
-            MFT_OUTPUT_DATA_BUFFER outData = {};
-            outData.pSample = outSample.Get();
-            DWORD status = 0;
-            HRESULT hr = m_encoder->ProcessOutput(0, 1, &outData, &status);
-            if (outData.pEvents) outData.pEvents->Release();
+            m_needInputCount--;
+            if (FAILED(m_encoder->ProcessInput(0, inSample.Get(), 0))) return false;
 
-            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-                ComPtr<IMFMediaType> newOutType;
-                if (SUCCEEDED(m_encoder->GetOutputAvailableType(0, 0, &newOutType))) {
-                    m_encoder->SetOutputType(0, newOutType.Get(), 0);
-                    UpdateSequenceHeaderCache();
-                }
-                continue;
+            uint64_t outWaitStart = NowMicros();
+            while (outBitStream.empty() && (NowMicros() - outWaitStart) < 55000ULL) {
+                if (!PumpAsyncEvents(outBitStream, outIsKeyFrame)) MicroSpinWait(50);
             }
-            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) break;
-
-            ComPtr<IMFSample> resultSample = outData.pSample;
-            if (resultSample) {
-                UINT32 cleanPoint = 0;
-                if (SUCCEEDED(resultSample->GetUINT32(MFSampleExtension_CleanPoint, &cleanPoint)) && cleanPoint)
-                    outIsKeyFrame = true;
-
-                ComPtr<IMFMediaBuffer> contiguousBuf;
-                if (SUCCEEDED(resultSample->ConvertToContiguousBuffer(&contiguousBuf))) {
-                    BYTE* pData = nullptr;
-                    DWORD cbLen = 0;
-                    if (SUCCEEDED(contiguousBuf->Lock(&pData, nullptr, &cbLen))) {
-                        if (ContainsIdrOrSpsNal(pData, cbLen)) outIsKeyFrame = true;
-                        if (outIsKeyFrame && !m_spsPpsHeader.empty() && outBitStream.empty())
-                            outBitStream.insert(outBitStream.end(), m_spsPpsHeader.begin(), m_spsPpsHeader.end());
-                        size_t cur = outBitStream.size();
-                        outBitStream.resize(cur + cbLen);
-                        memcpy(outBitStream.data() + cur, pData, cbLen);
-                        contiguousBuf->Unlock();
-                    }
-                }
-            }
+            return !outBitStream.empty();
         }
+
+        if (FAILED(m_encoder->ProcessInput(0, inSample.Get(), 0))) return false;
+        while (DrainSingleOutput(outBitStream, outIsKeyFrame)) {}
         return !outBitStream.empty();
     }
 
-    uint32_t GetWidth() const { return m_width; }
-    uint32_t GetHeight() const { return m_height; }
+    uint32_t GetWidth()      const { return m_width; }
+    uint32_t GetHeight()     const { return m_height; }
+    bool     IsHevc()        const { return m_useHevc; }
+    bool     IsHardwareGpu() const { return m_isHardwareMft; }
 
 private:
-    static bool ContainsIdrOrSpsNal(const uint8_t* data, size_t len) {
+    void ApplyLowLatencyCodecProperties() {
+        ComPtr<IMFAttributes> attr;
+        if (SUCCEEDED(m_encoder->GetAttributes(&attr))) {
+            attr->SetUINT32(MF_LOW_LATENCY, TRUE);
+            attr->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
+        }
+        if (!m_codecApi) m_encoder.As(&m_codecApi);
+        if (!m_codecApi) return;
+
+        VARIANT var = {};
+        var.vt = VT_BOOL;
+        var.boolVal = VARIANT_TRUE;
+        if (FAILED(m_codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &var))) {
+            VariantInit(&var);
+            var.vt = VT_UI4;
+            var.ulVal = 1;
+            m_codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &var);
+        }
+
+        VariantInit(&var);
+        var.vt = VT_UI4;
+        var.ulVal = 0; // Zero B-frames
+        m_codecApi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var);
+
+        var.ulVal = eAVEncCommonRateControlMode_LowDelayVBR;
+        if (FAILED(m_codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var))) {
+            var.ulVal = eAVEncCommonRateControlMode_CBR;
+            m_codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var);
+        }
+
+        var.ulVal = 12000000;
+        m_codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var);
+        var.ulVal = 24000000;
+        m_codecApi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &var);
+        var.ulVal = 0;
+        m_codecApi->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &var);
+        var.ulVal = m_fps * 4;
+        m_codecApi->SetValue(&CODECAPI_AVEncMPVGOPSize, &var);
+    }
+
+    bool TryInitTransform(uint32_t width, uint32_t height, uint32_t fps,
+                          IMFDXGIDeviceManager* dxgiManager, bool useHevc, bool hardware) {
+        Shutdown();
+        m_width = width;
+        m_height = height;
+        m_fps = fps;
+        m_useHevc = useHevc;
+
+        GUID outSubtype = useHevc ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+        if (hardware && dxgiManager) {
+            MFT_REGISTER_TYPE_INFO inFilter = { MFMediaType_Video, MFVideoFormat_NV12 };
+            MFT_REGISTER_TYPE_INFO outFilter = { MFMediaType_Video, outSubtype };
+            IMFActivate** ppActivate = nullptr;
+            UINT32 count = 0;
+            HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
+                                   MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                                   &inFilter, &outFilter, &ppActivate, &count);
+            if (SUCCEEDED(hr) && count > 0) {
+                for (UINT32 i = 0; i < count && !m_encoder; ++i) {
+                    ppActivate[i]->ActivateObject(IID_PPV_ARGS(&m_encoder));
+                }
+            }
+            if (ppActivate) {
+                for (UINT32 i = 0; i < count; ++i) ppActivate[i]->Release();
+                CoTaskMemFree(ppActivate);
+            }
+            if (!m_encoder) return false;
+
+            ComPtr<IMFAttributes> mftAttr;
+            if (SUCCEEDED(m_encoder->GetAttributes(&mftAttr))) {
+                UINT32 isAsync = 0;
+                if (SUCCEEDED(mftAttr->GetUINT32(MF_TRANSFORM_ASYNC, &isAsync)) && isAsync) {
+                    mftAttr->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+                    m_isAsyncMft = true;
+                    m_encoder.As(&m_eventGen);
+                }
+                UINT32 d3dAware = 0;
+                mftAttr->GetUINT32(MF_SA_D3D11_AWARE, &d3dAware);
+            }
+            if (FAILED(m_encoder->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiManager)))) {
+                Shutdown();
+                return false;
+            }
+            m_isHardwareMft = true;
+        } else {
+            if (useHevc) return false;
+            if (FAILED(CoCreateInstance(CLSID_CMSH264EncoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_encoder))))
+                return false;
+            m_isHardwareMft = false;
+            m_isAsyncMft = false;
+        }
+
+        ApplyLowLatencyCodecProperties();
+
+        ComPtr<IMFMediaType> outType;
+        MFCreateMediaType(&outType);
+        outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        outType->SetGUID(MF_MT_SUBTYPE, outSubtype);
+        outType->SetUINT32(MF_MT_AVG_BITRATE, 12000000);
+        outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (!useHevc) {
+            outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+        } else {
+            outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
+        }
+        MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, width, height);
+        MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, fps, 1);
+        MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+        if (FAILED(m_encoder->SetOutputType(0, outType.Get(), 0))) {
+            if (!useHevc) {
+                outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+                if (FAILED(m_encoder->SetOutputType(0, outType.Get(), 0))) {
+                    Shutdown();
+                    return false;
+                }
+            } else {
+                Shutdown();
+                return false;
+            }
+        }
+
+        // Подбор совместимого NV12 Input MediaType (особенно важно для аппаратных MFT NVENC/AMF/QSV)
+        bool inputSet = false;
+        for (DWORD idx = 0; idx < 16; ++idx) {
+            ComPtr<IMFMediaType> availIn;
+            if (FAILED(m_encoder->GetInputAvailableType(0, idx, &availIn))) break;
+            GUID sub = {};
+            availIn->GetGUID(MF_MT_SUBTYPE, &sub);
+            if (sub == MFVideoFormat_NV12) {
+                MFSetAttributeSize(availIn.Get(), MF_MT_FRAME_SIZE, width, height);
+                MFSetAttributeRatio(availIn.Get(), MF_MT_FRAME_RATE, fps, 1);
+                availIn->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+                if (SUCCEEDED(m_encoder->SetInputType(0, availIn.Get(), 0))) {
+                    inputSet = true;
+                    break;
+                }
+            }
+        }
+        if (!inputSet) {
+            ComPtr<IMFMediaType> inType;
+            MFCreateMediaType(&inType);
+            inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+            inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, width, height);
+            MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, fps, 1);
+            MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+            if (FAILED(m_encoder->SetInputType(0, inType.Get(), 0))) {
+                Shutdown();
+                return false;
+            }
+        }
+
+        ApplyLowLatencyCodecProperties();
+        UpdateSequenceHeaderCache();
+
+        m_encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        m_encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        return true;
+    }
+
+    bool PumpAsyncEvents(std::vector<uint8_t>& outBitStream, bool& outIsKeyFrame) {
+        if (!m_eventGen) return false;
+        bool handledAny = false;
+        while (true) {
+            ComPtr<IMFMediaEvent> ev;
+            HRESULT hr = m_eventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+            if (FAILED(hr) || !ev) break;
+            handledAny = true;
+
+            MediaEventType met = MEUnknown;
+            ev->GetType(&met);
+            if (met == METransformNeedInput) {
+                m_needInputCount++;
+            } else if (met == METransformHaveOutput) {
+                DrainSingleOutput(outBitStream, outIsKeyFrame);
+            }
+        }
+        return handledAny;
+    }
+
+    bool DrainSingleOutput(std::vector<uint8_t>& outBitStream, bool& outIsKeyFrame) {
+        MFT_OUTPUT_STREAM_INFO streamInfo = {};
+        m_encoder->GetOutputStreamInfo(0, &streamInfo);
+        bool providesSamples = (streamInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+
+        ComPtr<IMFSample> allocSample;
+        ComPtr<IMFMediaBuffer> allocBuf;
+        if (!providesSamples) {
+            MFCreateMemoryBuffer(streamInfo.cbSize ? streamInfo.cbSize : (m_width * m_height), &allocBuf);
+            MFCreateSample(&allocSample);
+            allocSample->AddBuffer(allocBuf.Get());
+        }
+
+        MFT_OUTPUT_DATA_BUFFER outData = {};
+        outData.pSample = allocSample.Get();
+        DWORD status = 0;
+        HRESULT hr = m_encoder->ProcessOutput(0, 1, &outData, &status);
+        if (outData.pEvents) outData.pEvents->Release();
+
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            ComPtr<IMFMediaType> newOutType;
+            if (SUCCEEDED(m_encoder->GetOutputAvailableType(0, 0, &newOutType))) {
+                m_encoder->SetOutputType(0, newOutType.Get(), 0);
+                UpdateSequenceHeaderCache();
+            }
+            return true;
+        }
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
+            if (providesSamples && outData.pSample) outData.pSample->Release();
+            return false;
+        }
+
+        ComPtr<IMFSample> resultSample;
+        if (providesSamples) resultSample.Attach(outData.pSample);
+        else                 resultSample = allocSample;
+
+        if (resultSample) {
+            UINT32 cleanPoint = 0;
+            if (SUCCEEDED(resultSample->GetUINT32(MFSampleExtension_CleanPoint, &cleanPoint)) && cleanPoint)
+                outIsKeyFrame = true;
+
+            ComPtr<IMFMediaBuffer> contiguousBuf;
+            if (SUCCEEDED(resultSample->ConvertToContiguousBuffer(&contiguousBuf))) {
+                BYTE* pData = nullptr;
+                DWORD cbLen = 0;
+                if (SUCCEEDED(contiguousBuf->Lock(&pData, nullptr, &cbLen)) && cbLen > 0) {
+                    if (ContainsKeyFrameNal(pData, cbLen, m_useHevc)) outIsKeyFrame = true;
+                    if (outIsKeyFrame && !m_spsPpsHeader.empty() && outBitStream.empty())
+                        outBitStream.insert(outBitStream.end(), m_spsPpsHeader.begin(), m_spsPpsHeader.end());
+                    size_t cur = outBitStream.size();
+                    outBitStream.resize(cur + cbLen);
+                    memcpy(outBitStream.data() + cur, pData, cbLen);
+                    contiguousBuf->Unlock();
+                }
+            }
+        }
+        return true;
+    }
+
+    bool BuildSoftwareFallbackBuffer(ID3D11Texture2D* nv12GpuTex, ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                                     ComPtr<IMFMediaBuffer>& outBuf) {
+        if (!dev || !ctx) return false;
+        if (!m_fallbackStagingTex) {
+            D3D11_TEXTURE2D_DESC desc = {};
+            nv12GpuTex->GetDesc(&desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateTexture2D(&desc, nullptr, &m_fallbackStagingTex))) return false;
+        }
+        ctx->CopyResource(m_fallbackStagingTex.Get(), nv12GpuTex);
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(ctx->Map(m_fallbackStagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+
+        size_t ySize = (size_t)m_width * m_height;
+        size_t totalBytes = ySize + ySize / 2;
+        if (FAILED(MFCreateMemoryBuffer((DWORD)totalBytes, &outBuf))) {
+            ctx->Unmap(m_fallbackStagingTex.Get(), 0);
+            return false;
+        }
+        BYTE* dst = nullptr;
+        if (FAILED(outBuf->Lock(&dst, nullptr, nullptr))) {
+            ctx->Unmap(m_fallbackStagingTex.Get(), 0);
+            return false;
+        }
+        const uint8_t* srcY = static_cast<const uint8_t*>(mapped.pData);
+        const uint8_t* srcUV = srcY + (size_t)mapped.RowPitch * m_height;
+        for (uint32_t y = 0; y < m_height; ++y)
+            memcpy(dst + (size_t)y * m_width, srcY + (size_t)y * mapped.RowPitch, m_width);
+        for (uint32_t y = 0; y < m_height / 2; ++y)
+            memcpy(dst + ySize + (size_t)y * m_width, srcUV + (size_t)y * mapped.RowPitch, m_width);
+        outBuf->Unlock();
+        outBuf->SetCurrentLength((DWORD)totalBytes);
+        ctx->Unmap(m_fallbackStagingTex.Get(), 0);
+        return true;
+    }
+
+    static bool ContainsKeyFrameNal(const uint8_t* data, size_t len, bool isHevc) {
         for (size_t i = 0; i + 4 < len; ++i) {
             if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
-                uint8_t nalType = data[i + 3] & 0x1F;
-                if (nalType == 5 || nalType == 7) return true;
+                if (!isHevc) {
+                    uint8_t nalType = data[i + 3] & 0x1F;
+                    if (nalType == 5 || nalType == 7) return true;
+                } else {
+                    uint8_t nalType = (data[i + 3] >> 1) & 0x3F;
+                    if ((nalType >= 19 && nalType <= 21) || nalType == 32 || nalType == 33) return true;
+                }
             }
         }
         return false;
@@ -1050,11 +1590,17 @@ private:
         }
     }
 
-    ComPtr<IMFTransform> m_encoder;
-    ComPtr<ICodecAPI>    m_codecApi;
-    std::vector<uint8_t> m_spsPpsHeader;
-    uint32_t             m_width = 0, m_height = 0, m_fps = 60;
-    int64_t              m_pts = 0;
+    ComPtr<IMFTransform>           m_encoder;
+    ComPtr<ICodecAPI>              m_codecApi;
+    ComPtr<IMFMediaEventGenerator> m_eventGen;
+    ComPtr<ID3D11Texture2D>        m_fallbackStagingTex;
+    std::vector<uint8_t>           m_spsPpsHeader;
+    uint32_t                       m_width = 0, m_height = 0, m_fps = 60;
+    uint32_t                       m_needInputCount = 0;
+    int64_t                        m_pts = 0;
+    bool                           m_isAsyncMft = false;
+    bool                           m_isHardwareMft = false;
+    bool                           m_useHevc = false;
 };
 
 struct DecodedNv12Frame {
@@ -1067,19 +1613,41 @@ struct DecodedNv12Frame {
 
 class LowLatencyH264Decoder {
 public:
-    bool Initialize(uint32_t width, uint32_t height) {
+    bool Initialize(uint32_t width, uint32_t height, bool isHevc = false) {
         m_decoder.Reset();
         m_displayWidth = width;
         m_displayHeight = height;
+        m_isHevc = isHevc;
         m_alignedWidth = (width + 15) & ~15u;
         m_alignedHeight = (height + 15) & ~15u;
         m_stride = m_alignedWidth;
 
-        if (FAILED(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_decoder))))
-            return false;
+        GUID inSubtype = isHevc ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+        if (isHevc) {
+            MFT_REGISTER_TYPE_INFO inFilter = { MFMediaType_Video, MFVideoFormat_HEVC };
+            MFT_REGISTER_TYPE_INFO outFilter = { MFMediaType_Video, MFVideoFormat_NV12 };
+            IMFActivate** ppAct = nullptr;
+            UINT32 count = 0;
+            if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+                                    MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                                    &inFilter, &outFilter, &ppAct, &count)) && count > 0) {
+                ppAct[0]->ActivateObject(IID_PPV_ARGS(&m_decoder));
+            }
+            if (ppAct) {
+                for (UINT32 i = 0; i < count; ++i) ppAct[i]->Release();
+                CoTaskMemFree(ppAct);
+            }
+            if (!m_decoder) return false;
+        } else {
+            if (FAILED(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_decoder))))
+                return false;
+        }
 
         ComPtr<IMFAttributes> attr;
-        if (SUCCEEDED(m_decoder->GetAttributes(&attr))) attr->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
+        if (SUCCEEDED(m_decoder->GetAttributes(&attr))) {
+            attr->SetUINT32(MF_LOW_LATENCY, TRUE);
+            attr->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
+        }
         ComPtr<ICodecAPI> codecApi;
         if (SUCCEEDED(m_decoder.As(&codecApi))) {
             VARIANT var = {};
@@ -1091,7 +1659,7 @@ public:
         ComPtr<IMFMediaType> inType;
         MFCreateMediaType(&inType);
         inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        inType->SetGUID(MF_MT_SUBTYPE, inSubtype);
         MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, width, height);
         inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
 
@@ -1103,16 +1671,16 @@ public:
         return true;
     }
 
-    bool DecodeAccessUnit(const uint8_t* h264Data, size_t len, uint32_t dispW, uint32_t dispH, DecodedNv12Frame& outFrame) {
-        if (!m_decoder || dispW != m_displayWidth || dispH != m_displayHeight) {
-            if (!Initialize(dispW, dispH)) return false;
+    bool DecodeAccessUnit(const uint8_t* bitData, size_t len, uint32_t dispW, uint32_t dispH, bool isHevc, DecodedNv12Frame& outFrame) {
+        if (!m_decoder || dispW != m_displayWidth || dispH != m_displayHeight || isHevc != m_isHevc) {
+            if (!Initialize(dispW, dispH, isHevc)) return false;
         }
 
         ComPtr<IMFMediaBuffer> inBuf;
         if (FAILED(MFCreateMemoryBuffer((DWORD)len, &inBuf))) return false;
         BYTE* dst = nullptr;
         if (FAILED(inBuf->Lock(&dst, nullptr, nullptr))) return false;
-        memcpy(dst, h264Data, len);
+        memcpy(dst, bitData, len);
         inBuf->Unlock();
         inBuf->SetCurrentLength((DWORD)len);
 
@@ -1129,9 +1697,10 @@ public:
         while (true) {
             MFT_OUTPUT_STREAM_INFO streamInfo = {};
             m_decoder->GetOutputStreamInfo(0, &streamInfo);
+            bool providesSamples = (streamInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
             ComPtr<IMFSample> outSample;
             ComPtr<IMFMediaBuffer> outBuf;
-            if (!(streamInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
+            if (!providesSamples) {
                 MFCreateMemoryBuffer(streamInfo.cbSize ? streamInfo.cbSize : (m_alignedWidth * m_alignedHeight * 2), &outBuf);
                 MFCreateSample(&outSample);
                 outSample->AddBuffer(outBuf.Get());
@@ -1147,9 +1716,15 @@ public:
                 NegotiateOutputType();
                 continue;
             }
-            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) break;
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
+                if (providesSamples && outData.pSample) outData.pSample->Release();
+                break;
+            }
 
-            ComPtr<IMFSample> resultSample = outData.pSample;
+            ComPtr<IMFSample> resultSample;
+            if (providesSamples) resultSample.Attach(outData.pSample);
+            else                 resultSample = outSample;
+
             if (resultSample) {
                 ComPtr<IMFMediaBuffer> mediaBuf;
                 if (SUCCEEDED(resultSample->GetBufferByIndex(0, &mediaBuf))) {
@@ -1213,6 +1788,7 @@ private:
     uint32_t m_displayWidth = 1920, m_displayHeight = 1080;
     uint32_t m_alignedWidth = 1920, m_alignedHeight = 1088, m_stride = 1920;
     int64_t  m_pts = 0;
+    bool     m_isHevc = false;
 };
 
 // ============================================================================
@@ -2000,7 +2576,8 @@ struct InputFrameBox {
 };
 
 enum class ModalPinMode {
-    SetHostSessionPin,
+    VerifyStartHost,
+    VerifyStopHost,
     ConfirmExitHostSession
 };
 
@@ -2011,6 +2588,13 @@ enum GuiControlIds : int {
     IDC_BTN_SRV_TOGGLE   = 108,
     IDC_BTN_SRV_TRAY     = 109,
     IDC_BTN_SRV_SENDFILE = 110,
+
+    IDC_TAB_HOST_STREAM  = 120,
+    IDC_TAB_HOST_SEC     = 121,
+    IDC_EDIT_SEC_CUR_PIN = 122,
+    IDC_EDIT_SEC_CONN_PW = 123,
+    IDC_EDIT_SEC_NEW_PIN = 124,
+    IDC_BTN_SEC_APPLY    = 125,
 
     IDC_BTN_CLI_SCAN     = 201,
     IDC_LIST_HOSTS       = 202,
@@ -2027,7 +2611,12 @@ enum GuiControlIds : int {
     IDC_MODAL_EDIT_PIN   = 401,
     IDC_MODAL_BTN_OK     = 402,
     IDC_MODAL_BTN_CANCEL = 403,
-    IDC_MODAL_BTN_EYE    = 404
+    IDC_MODAL_BTN_EYE    = 404,
+
+    IDC_WIZ_EDIT_CONN_PW = 501,
+    IDC_WIZ_EDIT_CTRL_PW = 502,
+    IDC_WIZ_BTN_SAVE     = 503,
+    IDC_WIZ_BTN_EYE      = 504
 };
 
 static constexpr UINT WM_APP_UPDATE_UI     = WM_APP + 10;
@@ -2042,6 +2631,16 @@ struct DiscoveredHostInfo {
     uint32_t    width, height;
 };
 
+struct OutboundEncodedFrame {
+    uint32_t             frameId = 0;
+    uint8_t              flags = 0;
+    uint16_t             width = 0;
+    uint16_t             height = 0;
+    uint32_t             encodeUs = 0;
+    uint64_t             captureQpcUs = 0;
+    std::vector<uint8_t> bitstream;
+};
+
 class RemoteDesktopApp {
 public:
     HWND  m_hwndMain = nullptr;
@@ -2053,15 +2652,18 @@ public:
     HBRUSH m_hDarkListBrush  = nullptr;
     HHOOK m_hKeyboardHook = nullptr;
     bool  m_trayAdded = false;
+    bool  m_runningAsService = false;
 
     // Редактируемые Win32-контролы (внутри кастомных рамок Direct2D)
     HWND m_editSrvName = nullptr, m_editSrvPass = nullptr, m_editSrvPort = nullptr;
+    HWND m_editSecCurPin = nullptr, m_editSecConnPw = nullptr, m_editSecNewPin = nullptr;
     HWND m_listHosts   = nullptr;
     HWND m_editCliIp   = nullptr, m_editCliPort = nullptr, m_editCliPass = nullptr;
 
-    // Рендеринг и pacer главного меню
+    // Рендеринг, вкладки и pacer главного меню
     UiFramePacer       m_framePacer;
     D2DOffscreenTarget m_mainCanvas;
+    int                m_hostActiveTab = 0; // 0 = Трансляция, 1 = Security & Startup
     float              m_pulsePhase = 0.0f;
     float              m_srvCardGlow = 0.0f;
     float              m_cliCardGlow = 0.0f;
@@ -2072,22 +2674,27 @@ public:
     D2D1_RECT_F        m_srvStatusBoxRect = {};
     D2D1_RECT_F        m_cliStatusBoxRect = {};
     D2D1_RECT_F        m_headerRect = {};
-    std::array<InputFrameBox, 6> m_inputFrames;
-    std::array<CanvasButton, 6>  m_buttons;
+    std::array<InputFrameBox, 9> m_inputFrames;
+    std::array<CanvasButton, 9>  m_buttons; // 0..5 основные + 6,7 вкладки + 8 применить настройки
     CanvasToggle       m_autoMinToggle;
+    CanvasToggle       m_autoStartToggle;
+    CanvasToggle       m_hevcToggle;
+    std::wstring       m_secStatusText;
+    bool               m_secStatusOk = true;
     int                m_hoveredBtnId = -1;
     int                m_pressedBtnId = -1;
-    bool               m_hoveredToggle = false;
-    bool               m_pressedToggle = false;
+    int                m_hoveredToggleIdx = -1;
+    int                m_pressedToggleIdx = -1;
     bool               m_trackingMouse = false;
 
-    // Состояние модального диалога PIN-кода сессии
+    // Состояние модального диалога пароля управления сессией
     struct PinModalState {
         bool               active = false;
-        ModalPinMode       mode = ModalPinMode::SetHostSessionPin;
+        ModalPinMode       mode = ModalPinMode::VerifyStopHost;
         HWND               hwnd = nullptr;
         HWND               hwndEdit = nullptr;
         D2DOffscreenTarget canvas;
+        std::wstring       verifiedPin;
         std::wstring       errorText;
         float              shakeTimer = 0.0f;
         bool               showPassword = false;
@@ -2099,16 +2706,51 @@ public:
         std::array<CanvasButton, 3> buttons; // OK, Cancel, Show/Hide
     } m_modal;
 
-    // Runtime PIN-код текущей хост-сессии (хранится ТОЛЬКО в памяти в виде солёного SHA-256)
+    // Состояние мастера первичной настройки (First-Time Setup Wizard)
+    struct SetupWizardState {
+        bool               active = false;
+        HWND               hwnd = nullptr;
+        HWND               editConnPw = nullptr;
+        HWND               editCtrlPw = nullptr;
+        D2DOffscreenTarget canvas;
+        CanvasToggle       autoStartToggle;
+        std::array<InputFrameBox, 2> frames;
+        std::array<CanvasButton, 2>  buttons; // Save, Eye
+        std::wstring       errorText;
+        float              shakeTimer = 0.0f;
+        bool               showPasswords = false;
+        bool               confirmed = false;
+        bool               trackingMouse = false;
+        int                hoveredBtnId = -1;
+        int                pressedBtnId = -1;
+        bool               hoveredToggle = false;
+        bool               pressedToggle = false;
+    } m_wizard;
+
+    // Конфигурация DPAPI и солёный SHA-256 пароль управления сессией
+    std::mutex          m_configMutex;
+    PersistentAppConfig m_config;
+    bool                m_configLoaded = false;
+
     std::mutex m_pinMutex;
     bool       m_hasSessionPin = false;
     uint8_t    m_sessionPinSalt[32] = {};
     uint8_t    m_sessionPinHash[32] = {};
 
-    // Состояние Сервера
+    // Named Pipe IPC (\\.\pipe\RadminUltraRD_IPC) для управления службой
+    std::atomic<bool>   m_ipcServerRunning{ false };
+    std::atomic<bool>   m_remoteServiceAttached{ false };
+    std::atomic<bool>   m_serviceStopAuthorized{ false };
+    HANDLE              m_hServiceStopEvent = nullptr;
+    std::thread         m_ipcServerThread;
+    uint64_t            m_lastIpcPollUs = 0;
+
+    // Состояние Сервера и выделенной сетевой очереди
     std::atomic<bool>     m_serverRunning{ false };
     std::atomic<bool>     m_clientAuthorized{ false };
     std::atomic<bool>     m_autoMinimize{ false };
+    std::atomic<bool>     m_preferHevc{ false };
+    std::atomic<bool>     m_gpuZeroCopyActive{ true };
     std::atomic<bool>     m_forceIdrNextFrame{ true };
     std::atomic<uint32_t> m_srvFps{ 0 }, m_srvEncodeUs{ 0 }, m_srvClientDecodeUs{ 0 }, m_srvRttUs{ 0 };
     std::mutex            m_srvInfoMutex;
@@ -2122,7 +2764,11 @@ public:
     bool                  m_hasClientUdpAddr = false;
     uint64_t              m_activeUdpToken = 0;
     uint8_t               m_srvSessionKey[32] = {};
-    std::thread           m_srvAcceptThread, m_srvDiscoveryThread, m_srvCaptureThread;
+    std::thread           m_srvAcceptThread, m_srvDiscoveryThread, m_srvCaptureThread, m_srvNetworkThread;
+
+    std::mutex                        m_netQueueMutex;
+    std::condition_variable           m_netQueueCv;
+    std::deque<OutboundEncodedFrame>  m_netOutQueue;
 
     // Состояние Клиента
     std::atomic<bool>     m_clientRunning{ false };
@@ -2152,29 +2798,43 @@ public:
     WINDOWPLACEMENT m_viewerPrevPlacement = { sizeof(WINDOWPLACEMENT) };
 
     // ========================================================================
-    // УПРАВЛЕНИЕ ДИНАМИЧЕСКИМ PIN-КОДОМ СЕССИИ
+    // УПРАВЛЕНИЕ DPAPI-КОНФИГОМ И СОЛЁНЫМ SHA-256 ПАРОЛЕМ УПРАВЛЕНИЯ СЕССИЕЙ
     // ========================================================================
-    bool SetRuntimeSessionPin(const wchar_t* pinChars, size_t charCount) {
-        if (!pinChars || charCount == 0) return false;
-        uint8_t salt[32] = {};
-        if (!CryptoEngine::RandomBytes(salt, sizeof(salt))) return false;
+    void LoadPersistentConfigIntoState() {
+        PersistentAppConfig loaded = {};
+        if (DpapiConfigStore::Load(loaded)) {
+            {
+                std::lock_guard<std::mutex> lock(m_configMutex);
+                m_config = loaded;
+                m_configLoaded = true;
+                m_serverPort = m_config.serverPort ? m_config.serverPort : DEFAULT_STREAM_PORT;
+                m_autoMinimize = (m_config.autoMinimize != 0);
+                m_preferHevc = (m_config.preferHevc != 0);
+            }
+            {
+                std::lock_guard<std::mutex> plock(m_pinMutex);
+                memcpy(m_sessionPinSalt, loaded.controlSalt, 32);
+                memcpy(m_sessionPinHash, loaded.controlHash, 32);
+                m_hasSessionPin = true;
+            }
+        }
+    }
 
-        std::vector<uint8_t> material(charCount * sizeof(wchar_t) + sizeof(salt));
-        memcpy(material.data(), pinChars, charCount * sizeof(wchar_t));
-        memcpy(material.data() + charCount * sizeof(wchar_t), salt, sizeof(salt));
-
-        uint8_t digest[32] = {};
-        bool ok = CryptoEngine::ComputeSHA256(material.data(), material.size(), digest);
-        SecureZeroMemory(material.data(), material.size());
-        if (!ok) return false;
-
-        std::lock_guard<std::mutex> lock(m_pinMutex);
-        memcpy(m_sessionPinSalt, salt, sizeof(salt));
-        memcpy(m_sessionPinHash, digest, sizeof(digest));
-        m_hasSessionPin = true;
-        SecureZeroMemory(salt, sizeof(salt));
-        SecureZeroMemory(digest, sizeof(digest));
-        return true;
+    void SyncUiControlsFromConfig() {
+        std::lock_guard<std::mutex> lock(m_configMutex);
+        if (!m_configLoaded) return;
+        if (IsWindow(m_editSrvName)) SetWindowTextW(m_editSrvName, m_config.serverName);
+        std::wstring wViewerPw = Utf8ToWide(m_config.viewerPassword);
+        if (IsWindow(m_editSrvPass)) SetWindowTextW(m_editSrvPass, wViewerPw.c_str());
+        if (IsWindow(m_editSecConnPw)) SetWindowTextW(m_editSecConnPw, wViewerPw.c_str());
+        SecureZeroMemory(wViewerPw.data(), wViewerPw.size() * sizeof(wchar_t));
+        if (IsWindow(m_editSrvPort)) SetWindowTextW(m_editSrvPort, std::to_wstring(m_config.serverPort).c_str());
+        m_autoMinToggle.checked = (m_config.autoMinimize != 0);
+        m_autoMinToggle.knobT = m_autoMinToggle.checked ? 1.0f : 0.0f;
+        m_autoStartToggle.checked = (m_config.autoStartWithWindows != 0);
+        m_autoStartToggle.knobT = m_autoStartToggle.checked ? 1.0f : 0.0f;
+        m_hevcToggle.checked = (m_config.preferHevc != 0);
+        m_hevcToggle.knobT = m_hevcToggle.checked ? 1.0f : 0.0f;
     }
 
     bool VerifyRuntimeSessionPin(const wchar_t* pinChars, size_t charCount) {
@@ -2187,33 +2847,274 @@ public:
             memcpy(expectedCopy, m_sessionPinHash, 32);
         }
 
-        std::vector<uint8_t> material(charCount * sizeof(wchar_t) + sizeof(saltCopy));
-        memcpy(material.data(), pinChars, charCount * sizeof(wchar_t));
-        memcpy(material.data() + charCount * sizeof(wchar_t), saltCopy, sizeof(saltCopy));
-
         uint8_t actual[32] = {};
-        bool ok = CryptoEngine::ComputeSHA256(material.data(), material.size(), actual);
+        bool ok = CryptoEngine::ComputeSaltedPasswordHash(pinChars, charCount, saltCopy, actual);
         bool match = ok && CryptoEngine::ConstantTimeEqual32(actual, expectedCopy);
 
-        SecureZeroMemory(material.data(), material.size());
         SecureZeroMemory(actual, sizeof(actual));
         SecureZeroMemory(saltCopy, sizeof(saltCopy));
         SecureZeroMemory(expectedCopy, sizeof(expectedCopy));
         return match;
     }
 
-    void ClearRuntimeSessionPin() {
-        std::lock_guard<std::mutex> lock(m_pinMutex);
-        m_hasSessionPin = false;
-        SecureZeroMemory(m_sessionPinSalt, sizeof(m_sessionPinSalt));
-        SecureZeroMemory(m_sessionPinHash, sizeof(m_sessionPinHash));
+    bool SaveNewCredentialsToDpapi(const wchar_t* viewerPw, const wchar_t* controlPw, size_t controlPwLen, bool autoStart, bool preferHevc) {
+        uint8_t newSalt[32] = {}, newHash[32] = {};
+        if (controlPw && controlPwLen > 0) {
+            if (!CryptoEngine::RandomBytes(newSalt, 32)) return false;
+            if (!CryptoEngine::ComputeSaltedPasswordHash(controlPw, controlPwLen, newSalt, newHash)) return false;
+        }
+
+        PersistentAppConfig updated = {};
+        {
+            std::lock_guard<std::mutex> lock(m_configMutex);
+            if (m_configLoaded) updated = m_config;
+            else {
+                DWORD compLen = _countof(updated.serverName);
+                GetComputerNameW(updated.serverName, &compLen);
+                updated.serverPort = DEFAULT_STREAM_PORT;
+            }
+            if (IsWindow(m_editSrvName)) {
+                wchar_t wName[64] = {};
+                GetWindowTextW(m_editSrvName, wName, _countof(wName));
+                if (wName[0]) wcsncpy_s(updated.serverName, wName, _TRUNCATE);
+            }
+            if (IsWindow(m_editSrvPort)) {
+                wchar_t wPort[16] = {};
+                GetWindowTextW(m_editSrvPort, wPort, _countof(wPort));
+                int p = _wtoi(wPort);
+                if (p > 0 && p <= 65535) updated.serverPort = (uint16_t)p;
+            }
+            updated.autoMinimize = m_autoMinimize.load() ? 1 : 0;
+            updated.autoStartWithWindows = autoStart ? 1 : 0;
+            updated.preferHevc = preferHevc ? 1 : 0;
+
+            if (viewerPw && viewerPw[0]) {
+                std::string utf8Pw = WideToUtf8(viewerPw);
+                strncpy_s(updated.viewerPassword, utf8Pw.c_str(), _TRUNCATE);
+                SecureZeroMemory(utf8Pw.data(), utf8Pw.size());
+            }
+            if (controlPw && controlPwLen > 0) {
+                memcpy(updated.controlSalt, newSalt, 32);
+                memcpy(updated.controlHash, newHash, 32);
+            }
+            m_config = updated;
+            m_configLoaded = true;
+            m_preferHevc = preferHevc;
+        }
+
+        if (controlPw && controlPwLen > 0) {
+            std::lock_guard<std::mutex> plock(m_pinMutex);
+            memcpy(m_sessionPinSalt, newSalt, 32);
+            memcpy(m_sessionPinHash, newHash, 32);
+            m_hasSessionPin = true;
+        }
+
+        bool saved = DpapiConfigStore::Save(updated);
+        SecureZeroMemory(&updated, sizeof(updated));
+        SecureZeroMemory(newSalt, sizeof(newSalt));
+        SecureZeroMemory(newHash, sizeof(newHash));
+        return saved;
+    }
+
+    // ========================================================================
+    // NAMED PIPE IPC (\\.\pipe\RadminUltraRD_IPC) ДЛЯ РЕЖИМА WINDOWS SERVICE
+    // ========================================================================
+    static bool SendIpcRequest(uint8_t command, const wchar_t* sessionPassword, IpcResponsePacket& outResp, DWORD timeoutMs = 800) {
+        outResp = {};
+        if (!WaitNamedPipeW(IPC_PIPE_NAME, timeoutMs)) return false;
+        HANDLE hPipe = CreateFileW(IPC_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hPipe == INVALID_HANDLE_VALUE) return false;
+
+        DWORD mode = PIPE_READMODE_MESSAGE;
+        SetNamedPipeHandleState(hPipe, &mode, nullptr, nullptr);
+
+        IpcRequestPacket req = {};
+        req.magic = MAGIC_IPC;
+        req.command = command;
+        if (sessionPassword) wcsncpy_s(req.sessionPassword, sessionPassword, _TRUNCATE);
+
+        DWORD written = 0, readBytes = 0;
+        bool ok = WriteFile(hPipe, &req, sizeof(req), &written, nullptr) && written == sizeof(req) &&
+                  ReadFile(hPipe, &outResp, sizeof(outResp), &readBytes, nullptr) &&
+                  readBytes == sizeof(outResp) && outResp.magic == MAGIC_IPC;
+
+        SecureZeroMemory(&req, sizeof(req));
+        CloseHandle(hPipe);
+        return ok;
+    }
+
+    void StartIpcPipeServer() {
+        if (m_ipcServerRunning.exchange(true)) return;
+        m_ipcServerThread = std::thread([this]() {
+            PSECURITY_DESCRIPTOR pSD = nullptr;
+            SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE };
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AU)",
+                    SDDL_REVISION_1, &pSD, nullptr)) {
+                sa.lpSecurityDescriptor = pSD;
+            }
+
+            while (m_ipcServerRunning) {
+                HANDLE hPipe = CreateNamedPipeW(
+                    IPC_PIPE_NAME,
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    4, sizeof(IpcResponsePacket), sizeof(IpcRequestPacket), 500,
+                    sa.lpSecurityDescriptor ? &sa : nullptr);
+                if (hPipe == INVALID_HANDLE_VALUE) {
+                    Sleep(250);
+                    continue;
+                }
+
+                OVERLAPPED ov = {};
+                ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                BOOL connected = ConnectNamedPipe(hPipe, &ov);
+                if (!connected) {
+                    DWORD err = GetLastError();
+                    if (err == ERROR_IO_PENDING) {
+                        while (m_ipcServerRunning) {
+                            DWORD w = WaitForSingleObject(ov.hEvent, 250);
+                            if (w == WAIT_OBJECT_0) { connected = TRUE; break; }
+                        }
+                        if (!connected) CancelIo(hPipe);
+                    } else if (err == ERROR_PIPE_CONNECTED) {
+                        connected = TRUE;
+                    }
+                }
+
+                if (connected && m_ipcServerRunning) {
+                    IpcRequestPacket req = {};
+                    DWORD rd = 0;
+                    OVERLAPPED rov = {};
+                    rov.hEvent = ov.hEvent;
+                    ResetEvent(rov.hEvent);
+                    if (ReadFile(hPipe, &req, sizeof(req), &rd, &rov) ||
+                        (GetLastError() == ERROR_IO_PENDING && WaitForSingleObject(rov.hEvent, 1500) == WAIT_OBJECT_0 &&
+                         GetOverlappedResult(hPipe, &rov, &rd, FALSE))) {
+                        if (rd == sizeof(req) && req.magic == MAGIC_IPC) {
+                            IpcResponsePacket resp = {};
+                            resp.magic = MAGIC_IPC;
+                            HandleIncomingIpcCommand(req, resp);
+
+                            DWORD wr = 0;
+                            ResetEvent(rov.hEvent);
+                            if (!WriteFile(hPipe, &resp, sizeof(resp), &wr, &rov) && GetLastError() == ERROR_IO_PENDING) {
+                                WaitForSingleObject(rov.hEvent, 1500);
+                            }
+                            FlushFileBuffers(hPipe);
+                        }
+                    }
+                    SecureZeroMemory(&req, sizeof(req));
+                    DisconnectNamedPipe(hPipe);
+                }
+
+                CloseHandle(ov.hEvent);
+                CloseHandle(hPipe);
+            }
+
+            if (pSD) LocalFree(pSD);
+        });
+    }
+
+    void StopIpcPipeServer() {
+        if (!m_ipcServerRunning.exchange(false)) return;
+        if (m_ipcServerThread.joinable()) m_ipcServerThread.join();
+    }
+
+    void HandleIncomingIpcCommand(const IpcRequestPacket& req, IpcResponsePacket& resp) {
+        size_t pwLen = wcsnlen(req.sessionPassword, _countof(req.sessionPassword));
+        if (req.command == IPC_CMD_QUERY_STATUS) {
+            resp.ok = 1;
+        } else if (req.command == IPC_CMD_START_HOST) {
+            LoadPersistentConfigIntoState();
+            if (pwLen == 0 || !VerifyRuntimeSessionPin(req.sessionPassword, pwLen)) {
+                resp.ok = 0;
+                wcscpy_s(resp.message, L"Неверный пароль управления сессией!");
+            } else {
+                if (!m_serverRunning) StartServerUnattended();
+                resp.ok = m_serverRunning ? 1 : 0;
+                wcscpy_s(resp.message, resp.ok ? L"Хост запущен" : L"Ошибка привязки порта");
+            }
+        } else if (req.command == IPC_CMD_STOP_HOST) {
+            // Проверка солёного SHA-256 хеша пароля управления сессией перед остановкой хоста
+            LoadPersistentConfigIntoState();
+            if (pwLen == 0 || !VerifyRuntimeSessionPin(req.sessionPassword, pwLen)) {
+                resp.ok = 0;
+                wcscpy_s(resp.message, L"Отказано: неверный пароль управления сессией!");
+            } else {
+                StopServerInternal();
+                resp.ok = 1;
+                wcscpy_s(resp.message, L"Хост остановлен");
+                if (m_runningAsService && m_hServiceStopEvent) {
+                    m_serviceStopAuthorized = true;
+                    SetEvent(m_hServiceStopEvent);
+                }
+            }
+        } else if (req.command == IPC_CMD_RELOAD_CONFIG) {
+            if (pwLen == 0 || !VerifyRuntimeSessionPin(req.sessionPassword, pwLen)) {
+                resp.ok = 0;
+                wcscpy_s(resp.message, L"Неверный пароль сессии!");
+            } else {
+                LoadPersistentConfigIntoState();
+                resp.ok = 1;
+                wcscpy_s(resp.message, L"Конфигурация обновлена");
+            }
+        }
+
+        resp.hostRunning = m_serverRunning.load() ? 1 : 0;
+        resp.clientAuthorized = m_clientAuthorized.load() ? 1 : 0;
+        resp.serverPort = m_serverPort;
+        resp.srvFps = m_srvFps.load();
+        resp.srvEncodeUs = m_srvEncodeUs.load();
+        resp.srvClientDecodeUs = m_srvClientDecodeUs.load();
+        resp.srvRttUs = m_srvRttUs.load();
+        {
+            std::lock_guard<std::mutex> lock(m_srvInfoMutex);
+            strncpy_s(resp.radminIp, m_radminIp.c_str(), _TRUNCATE);
+            strncpy_s(resp.connectedClientIp, m_connectedClientIp.c_str(), _TRUNCATE);
+        }
+    }
+
+    void PollExternalServiceStatusIfNeeded() {
+        if (m_ipcServerRunning.load()) return;
+        uint64_t now = NowMicros();
+        if (now - m_lastIpcPollUs < 350000ULL) return;
+        m_lastIpcPollUs = now;
+
+        IpcResponsePacket resp = {};
+        if (SendIpcRequest(IPC_CMD_QUERY_STATUS, nullptr, resp, 60)) {
+            m_remoteServiceAttached = true;
+            bool prevRun = m_serverRunning.exchange(resp.hostRunning != 0);
+            bool prevAuth = m_clientAuthorized.exchange(resp.clientAuthorized != 0);
+            m_serverPort = resp.serverPort ? resp.serverPort : m_serverPort;
+            m_srvFps = resp.srvFps;
+            m_srvEncodeUs = resp.srvEncodeUs;
+            m_srvClientDecodeUs = resp.srvClientDecodeUs;
+            m_srvRttUs = resp.srvRttUs;
+            {
+                std::lock_guard<std::mutex> lock(m_srvInfoMutex);
+                if (resp.radminIp[0]) m_radminIp = resp.radminIp;
+                m_connectedClientIp = resp.connectedClientIp;
+            }
+            if (prevRun != (resp.hostRunning != 0) || prevAuth != (resp.clientAuthorized != 0)) {
+                UpdateTrayTooltip();
+                RefreshButtonVisualStates();
+            }
+        } else if (m_remoteServiceAttached.exchange(false)) {
+            m_serverRunning = false;
+            m_clientAuthorized = false;
+            UpdateTrayTooltip();
+            RefreshButtonVisualStates();
+        }
     }
 
     bool RunPinModalDialog(ModalPinMode mode);
+    bool RunFirstTimeSetupWizard();
     void HandleCloseRequest();
     void TickAndRenderUi(float dt);
     void PaintMainWindow(HWND hwnd);
     void PaintModalWindow(HWND hwnd);
+    void PaintWizardWindow(HWND hwnd);
 
     void SetFileStatus(bool forServer, const std::wstring& text, float pct = -1.0f) {
         {
@@ -2426,27 +3327,89 @@ public:
     }
 
     // ========================================================================
-    // СЕРВЕРНАЯ ЛОГИКА
+    // СЕРВЕРНАЯ ЛОГИКА (ZERO-COPY GPU + ВЫДЕЛЕННЫЙ СЕТЕВОЙ ПОТОК + IPC ЗАЩИТА)
     // ========================================================================
     void StartServerWithPinPrompt() {
         if (m_serverRunning) return;
-        if (!RunPinModalDialog(ModalPinMode::SetHostSessionPin)) {
-            ClearRuntimeSessionPin();
-            return;
+        LoadPersistentConfigIntoState();
+        if (!m_configLoaded) {
+            if (!RunFirstTimeSetupWizard()) return;
+        } else {
+            if (!RunPinModalDialog(ModalPinMode::VerifyStartHost)) return;
         }
-        StartServerInternal();
+
+        if (m_remoteServiceAttached.load()) {
+            IpcResponsePacket resp = {};
+            if (SendIpcRequest(IPC_CMD_START_HOST, m_modal.verifiedPin.c_str(), resp, 1500) && resp.ok) {
+                SecureZeroMemory(m_modal.verifiedPin.data(), m_modal.verifiedPin.size() * sizeof(wchar_t));
+                m_modal.verifiedPin.clear();
+                m_serverRunning = true;
+                UpdateTrayTooltip();
+                RefreshButtonVisualStates();
+                return;
+            }
+        }
+        SecureZeroMemory(m_modal.verifiedPin.data(), m_modal.verifiedPin.size() * sizeof(wchar_t));
+        m_modal.verifiedPin.clear();
+        StartServerUnattended();
     }
 
-    void StartServerInternal() {
+    bool RequestAuthenticatedStopServer() {
+        if (!m_serverRunning.load()) return true;
+        LoadPersistentConfigIntoState();
+        if (!RunPinModalDialog(ModalPinMode::VerifyStopHost)) {
+            return false;
+        }
+
+        if (m_remoteServiceAttached.load()) {
+            IpcResponsePacket resp = {};
+            bool ipcOk = SendIpcRequest(IPC_CMD_STOP_HOST, m_modal.verifiedPin.c_str(), resp, 2000) && resp.ok;
+            SecureZeroMemory(m_modal.verifiedPin.data(), m_modal.verifiedPin.size() * sizeof(wchar_t));
+            m_modal.verifiedPin.clear();
+            if (!ipcOk) {
+                MessageBoxW(m_hwndMain, resp.message[0] ? resp.message : L"Не удалось остановить службу по IPC!",
+                            L"Отказ остановки", MB_ICONERROR);
+                return false;
+            }
+            m_serverRunning = false;
+            m_clientAuthorized = false;
+            UpdateTrayTooltip();
+            RefreshButtonVisualStates();
+            return true;
+        }
+
+        SecureZeroMemory(m_modal.verifiedPin.data(), m_modal.verifiedPin.size() * sizeof(wchar_t));
+        m_modal.verifiedPin.clear();
+        StopServerInternal();
+        return true;
+    }
+
+    void StartServerUnattended() {
         if (m_serverRunning) return;
+        LoadPersistentConfigIntoState();
 
-        wchar_t wNameBuf[64] = {}, wPassBuf[128] = {}, wPortBuf[16] = {};
-        GetWindowTextW(m_editSrvName, wNameBuf, _countof(wNameBuf));
-        GetWindowTextW(m_editSrvPass, wPassBuf, _countof(wPassBuf));
-        GetWindowTextW(m_editSrvPort, wPortBuf, _countof(wPortBuf));
+        std::string serverName = "Radmin-Host";
+        std::string serverPass = "12345";
+        {
+            std::lock_guard<std::mutex> lock(m_configMutex);
+            if (m_configLoaded) {
+                if (m_config.serverName[0]) serverName = WideToUtf8(m_config.serverName);
+                if (m_config.viewerPassword[0]) serverPass = m_config.viewerPassword;
+                m_serverPort = m_config.serverPort ? m_config.serverPort : DEFAULT_STREAM_PORT;
+                m_autoMinimize = (m_config.autoMinimize != 0);
+                m_preferHevc = (m_config.preferHevc != 0);
+            }
+        }
 
-        int parsedPort = _wtoi(wPortBuf);
-        m_serverPort = (parsedPort > 0 && parsedPort <= 65535) ? (uint16_t)parsedPort : DEFAULT_STREAM_PORT;
+        if (IsWindow(m_editSrvName) && IsWindow(m_editSrvPort)) {
+            wchar_t wNameBuf[64] = {}, wPortBuf[16] = {};
+            GetWindowTextW(m_editSrvName, wNameBuf, _countof(wNameBuf));
+            GetWindowTextW(m_editSrvPort, wPortBuf, _countof(wPortBuf));
+            if (wNameBuf[0]) serverName = WideToUtf8(wNameBuf);
+            int parsedPort = _wtoi(wPortBuf);
+            if (parsedPort > 0 && parsedPort <= 65535) m_serverPort = (uint16_t)parsedPort;
+        }
+
         {
             std::lock_guard<std::mutex> lock(m_srvInfoMutex);
             m_radminIp = DetectRadminVpnIP();
@@ -2455,6 +3418,7 @@ public:
         m_srvListenTcp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         BOOL reuse = TRUE;
         setsockopt(m_srvListenTcp, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+        ConfigureLowLatencySocket(m_srvListenTcp, true, false);
 
         sockaddr_in bindAddr = {};
         bindAddr.sin_family = AF_INET;
@@ -2462,24 +3426,23 @@ public:
         bindAddr.sin_port = htons(m_serverPort);
 
         if (bind(m_srvListenTcp, (sockaddr*)&bindAddr, sizeof(bindAddr)) == SOCKET_ERROR ||
-            listen(m_srvListenTcp, 1) == SOCKET_ERROR) {
+            listen(m_srvListenTcp, 2) == SOCKET_ERROR) {
             closesocket(m_srvListenTcp);
             m_srvListenTcp = INVALID_SOCKET;
-            SecureZeroMemory(wPassBuf, sizeof(wPassBuf));
-            ClearRuntimeSessionPin();
-            MessageBoxW(m_hwndMain, L"Не удалось занять порт сервера!", L"Ошибка", MB_ICONERROR);
+            SecureZeroMemory(serverPass.data(), serverPass.size());
+            if (m_hwndMain && !m_runningAsService) {
+                MessageBoxW(m_hwndMain, L"Не удалось занять порт сервера!", L"Ошибка", MB_ICONERROR);
+            }
             return;
         }
 
         m_srvVideoUdp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        int sndBuf = 8 * 1024 * 1024;
-        setsockopt(m_srvVideoUdp, SOL_SOCKET, SO_SNDBUF, (const char*)&sndBuf, sizeof(sndBuf));
-        DisableUdpConnReset(m_srvVideoUdp);
+        ConfigureLowLatencySocket(m_srvVideoUdp, false, true);
         bind(m_srvVideoUdp, (sockaddr*)&bindAddr, sizeof(bindAddr));
 
         m_srvDiscUdp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         setsockopt(m_srvDiscUdp, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
-        DisableUdpConnReset(m_srvDiscUdp);
+        ConfigureLowLatencySocket(m_srvDiscUdp, false, true);
 
         sockaddr_in discAddr = {};
         discAddr.sin_family = AF_INET;
@@ -2487,33 +3450,37 @@ public:
         discAddr.sin_port = htons(DISCOVERY_UDP_PORT);
         bind(m_srvDiscUdp, (sockaddr*)&discAddr, sizeof(discAddr));
 
+        {
+            std::lock_guard<std::mutex> qlock(m_netQueueMutex);
+            m_netOutQueue.clear();
+        }
+
         m_serverRunning = true;
         if (IsWindow(m_editSrvName)) SendMessageW(m_editSrvName, EM_SETREADONLY, TRUE, 0);
         if (IsWindow(m_editSrvPass)) SendMessageW(m_editSrvPass, EM_SETREADONLY, TRUE, 0);
         if (IsWindow(m_editSrvPort)) SendMessageW(m_editSrvPort, EM_SETREADONLY, TRUE, 0);
         UpdateTrayTooltip();
 
-        std::string serverName = wNameBuf[0] ? WideToUtf8(wNameBuf) : "Radmin-Host";
-        std::string serverPass = WideToUtf8(wPassBuf);
-        SecureZeroMemory(wPassBuf, sizeof(wPassBuf));
-
         m_srvDiscoveryThread = std::thread(&RemoteDesktopApp::ServerDiscoveryLoop, this, serverName);
         m_srvAcceptThread    = std::thread(&RemoteDesktopApp::ServerAcceptAndControlLoop, this, serverPass);
+        m_srvNetworkThread   = std::thread(&RemoteDesktopApp::ServerNetworkWorkerLoop, this);
         m_srvCaptureThread   = std::thread(&RemoteDesktopApp::ServerCaptureAndEncodeLoop, this);
         SecureZeroMemory(serverPass.data(), serverPass.size());
 
+        if (!m_ipcServerRunning.load()) {
+            StartIpcPipeServer();
+        }
+
         RefreshButtonVisualStates();
-        if (m_autoMinimize.load()) {
+        if (m_autoMinimize.load() && IsWindow(m_hwndMain)) {
             ShowWindow(m_hwndMain, SW_MINIMIZE);
         }
     }
 
-    void StopServer() {
-        if (!m_serverRunning.exchange(false)) {
-            ClearRuntimeSessionPin();
-            return;
-        }
+    void StopServerInternal() {
+        if (!m_serverRunning.exchange(false)) return;
         m_clientAuthorized = false;
+        m_netQueueCv.notify_all();
 
         if (m_srvListenTcp != INVALID_SOCKET) { closesocket(m_srvListenTcp); m_srvListenTcp = INVALID_SOCKET; }
         if (m_srvClientTcp != INVALID_SOCKET) { closesocket(m_srvClientTcp); m_srvClientTcp = INVALID_SOCKET; }
@@ -2523,6 +3490,12 @@ public:
         if (m_srvDiscoveryThread.joinable()) m_srvDiscoveryThread.join();
         if (m_srvAcceptThread.joinable())    m_srvAcceptThread.join();
         if (m_srvCaptureThread.joinable())   m_srvCaptureThread.join();
+        if (m_srvNetworkThread.joinable())   m_srvNetworkThread.join();
+
+        {
+            std::lock_guard<std::mutex> qlock(m_netQueueMutex);
+            m_netOutQueue.clear();
+        }
 
         m_inputAndClip.ReleaseAllHeldKeys();
         {
@@ -2533,17 +3506,17 @@ public:
         m_srvEncodeUs = 0;
         m_srvClientDecodeUs = 0;
         m_srvRttUs = 0;
-        ClearRuntimeSessionPin();
 
         if (IsWindow(m_editSrvName)) SendMessageW(m_editSrvName, EM_SETREADONLY, FALSE, 0);
-        if (IsWindow(m_editSrvPass)) SendMessageW(m_editSrvPass, EM_SETREADONLY, FALSE, 0);
         if (IsWindow(m_editSrvPort)) SendMessageW(m_editSrvPort, EM_SETREADONLY, FALSE, 0);
         UpdateTrayTooltip();
         RefreshButtonVisualStates();
+        if (m_hwndMain) PostMessageW(m_hwndMain, WM_APP_UPDATE_UI, 0, 0);
     }
 
     void ServerDiscoveryLoop(std::string serverName) {
         while (m_serverRunning) {
+            if (!WaitSocketReady(m_srvDiscUdp, false, 200)) continue;
             DiscoveryPacket pkt = {};
             sockaddr_in from = {};
             int fromLen = sizeof(from);
@@ -2563,33 +3536,112 @@ public:
         }
     }
 
-    void ServerAcceptAndControlLoop(std::string password) {
-        std::thread udpHandshakeListener([this]() {
-            char buf[64];
-            while (m_serverRunning) {
+    void ServerNetworkWorkerLoop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        DWORD mmcssIdx = 0;
+        HANDLE hMmcss = AvSetMmThreadCharacteristicsW(L"Games", &mmcssIdx);
+
+        uint8_t packetBuf[sizeof(UdpVideoHeader) + MAX_UDP_PAYLOAD];
+        char ctrlUdpBuf[64];
+
+        while (m_serverRunning) {
+            // Неблокирующий приём UDP Hello и PLI (мгновенный запрос IDR при потере пакетов)
+            while (m_srvVideoUdp != INVALID_SOCKET) {
                 sockaddr_in from = {};
                 int fromLen = sizeof(from);
-                int r = recvfrom(m_srvVideoUdp, buf, sizeof(buf), 0, (sockaddr*)&from, &fromLen);
-                if (r >= 12 && *reinterpret_cast<uint32_t*>(buf) == MAGIC_VIDEO) {
-                    uint64_t token = *reinterpret_cast<uint64_t*>(buf + 4);
-                    if (token == m_activeUdpToken && token != 0) {
+                int r = recvfrom(m_srvVideoUdp, ctrlUdpBuf, sizeof(ctrlUdpBuf), 0, (sockaddr*)&from, &fromLen);
+                if (r < 12) break;
+                uint32_t magic = *reinterpret_cast<const uint32_t*>(ctrlUdpBuf);
+                uint64_t token = *reinterpret_cast<const uint64_t*>(ctrlUdpBuf + 4);
+                if (token == m_activeUdpToken && token != 0) {
+                    if (magic == MAGIC_VIDEO) {
                         std::lock_guard<std::mutex> lock(m_srvClientUdpMutex);
                         m_srvClientUdpAddr = from;
                         m_hasClientUdpAddr = true;
                         m_forceIdrNextFrame = true;
+                    } else if (magic == MAGIC_VIDEO_PLI) {
+                        m_forceIdrNextFrame = true;
                     }
                 }
             }
-        });
 
+            OutboundEncodedFrame frame;
+            bool hasFrame = false;
+            {
+                std::unique_lock<std::mutex> qlock(m_netQueueMutex);
+                if (m_netOutQueue.empty()) {
+                    m_netQueueCv.wait_for(qlock, std::chrono::milliseconds(4));
+                }
+                if (!m_netOutQueue.empty()) {
+                    frame = std::move(m_netOutQueue.front());
+                    m_netOutQueue.pop_front();
+                    hasFrame = true;
+                }
+            }
+
+            if (!hasFrame || !m_serverRunning) continue;
+
+            sockaddr_in targetAddr = {};
+            bool canSendUdp = false;
+            {
+                std::lock_guard<std::mutex> lock(m_srvClientUdpMutex);
+                targetAddr = m_srvClientUdpAddr;
+                canSendUdp = m_hasClientUdpAddr;
+            }
+            if (!canSendUdp || frame.bitstream.empty()) continue;
+
+            size_t totalBytes = frame.bitstream.size();
+            uint16_t totalChunks = (uint16_t)((totalBytes + MAX_UDP_PAYLOAD - 1) / MAX_UDP_PAYLOAD);
+
+            for (uint16_t idx = 0; idx < totalChunks && m_serverRunning; ++idx) {
+                size_t offset = (size_t)idx * MAX_UDP_PAYLOAD;
+                uint16_t chunkLen = (uint16_t)std::min<size_t>(MAX_UDP_PAYLOAD, totalBytes - offset);
+
+                auto* vHdr = reinterpret_cast<UdpVideoHeader*>(packetBuf);
+                vHdr->magic = MAGIC_VIDEO;
+                vHdr->sessionToken = m_activeUdpToken;
+                vHdr->frameId = frame.frameId;
+                vHdr->chunkIdx = idx;
+                vHdr->totalChunks = totalChunks;
+                vHdr->flags = frame.flags;
+                vHdr->width = frame.width;
+                vHdr->height = frame.height;
+                vHdr->encodeUs = frame.encodeUs;
+                vHdr->captureQpcUs = frame.captureQpcUs;
+                vHdr->payloadSize = chunkLen;
+
+                memcpy(packetBuf + sizeof(UdpVideoHeader), frame.bitstream.data() + offset, chunkLen);
+                int sent = sendto(m_srvVideoUdp, (const char*)packetBuf, sizeof(UdpVideoHeader) + chunkLen,
+                                  0, (sockaddr*)&targetAddr, sizeof(targetAddr));
+                if (sent == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+                    WaitSocketReady(m_srvVideoUdp, true, 5);
+                    sendto(m_srvVideoUdp, (const char*)packetBuf, sizeof(UdpVideoHeader) + chunkLen,
+                           0, (sockaddr*)&targetAddr, sizeof(targetAddr));
+                }
+                if ((idx & 31) == 31) MicroSpinWait(45);
+            }
+        }
+
+        if (hMmcss) AvRevertMmThreadCharacteristics(hMmcss);
+    }
+
+    void ServerAcceptAndControlLoop(std::string fallbackPassword) {
         while (m_serverRunning) {
             sockaddr_in cliAddr = {};
             int addrLen = sizeof(cliAddr);
             SOCKET clientSock = accept(m_srvListenTcp, (sockaddr*)&cliAddr, &addrLen);
             if (clientSock == INVALID_SOCKET) break;
 
-            BOOL noDelay = TRUE;
-            setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY, (const char*)&noDelay, sizeof(noDelay));
+            // TCP_NODELAY + 4MB SO_SNDBUF/SO_RCVBUF + неблокирующий ввод-вывод
+            ConfigureLowLatencySocket(clientSock, true, true);
+
+            std::string activePassword = fallbackPassword;
+            {
+                std::lock_guard<std::mutex> lock(m_configMutex);
+                if (m_configLoaded && m_config.viewerPassword[0]) {
+                    activePassword = m_config.viewerPassword;
+                }
+            }
 
             AuthChallengePayload chal = {};
             CryptoEngine::RandomBytes(chal.salt, 32);
@@ -2600,6 +3652,7 @@ public:
             ControlHeader hdr = { MAGIC_CONTROL, CTRL_AUTH_CHALLENGE, sizeof(chal) };
             if (!SendAllTcp(clientSock, &hdr, sizeof(hdr)) || !SendAllTcp(clientSock, &chal, sizeof(chal))) {
                 closesocket(clientSock);
+                SecureZeroMemory(activePassword.data(), activePassword.size());
                 continue;
             }
 
@@ -2610,13 +3663,16 @@ public:
                 respHdr.payloadSize != sizeof(resp) ||
                 !RecvAllTcp(clientSock, &resp, sizeof(resp))) {
                 closesocket(clientSock);
+                SecureZeroMemory(activePassword.data(), activePassword.size());
                 continue;
             }
 
-            std::vector<uint8_t> pwdSalt(password.begin(), password.end());
+            std::vector<uint8_t> pwdSalt(activePassword.begin(), activePassword.end());
+            SecureZeroMemory(activePassword.data(), activePassword.size());
             pwdSalt.insert(pwdSalt.end(), chal.salt, chal.salt + 32);
             uint8_t pwdHash[32] = {}, expectedHmac[32] = {};
             CryptoEngine::ComputeSHA256(pwdSalt.data(), pwdSalt.size(), pwdHash);
+            SecureZeroMemory(pwdSalt.data(), pwdSalt.size());
             CryptoEngine::ComputeHMACSHA256(pwdHash, 32, chal.challenge, 32, expectedHmac);
 
             bool authOk = CryptoEngine::ConstantTimeEqual32(expectedHmac, resp.hmac);
@@ -2647,13 +3703,14 @@ public:
                 }
 
                 m_srvClientTcp = clientSock;
-                m_forceIdrNextFrame = true;
+                m_forceIdrNextFrame = true; // Немедленный IDR при подключении клиента
                 m_clientAuthorized = true;
 
                 if (m_autoMinimize.load() && m_hwndMain) {
                     PostMessageW(m_hwndMain, WM_APP_AUTO_MINIMIZE, 0, 0);
                 }
             }
+            SecureZeroMemory(pwdHash, sizeof(pwdHash));
 
             ControlHeader resHdr = { MAGIC_CONTROL, CTRL_AUTH_RESULT, sizeof(resPayload) };
             SendAllTcp(clientSock, &resHdr, sizeof(resHdr));
@@ -2664,7 +3721,7 @@ public:
                 continue;
             }
 
-            PostMessageW(m_hwndMain, WM_APP_UPDATE_UI, 0, 0);
+            if (m_hwndMain) PostMessageW(m_hwndMain, WM_APP_UPDATE_UI, 0, 0);
 
             bool isLoopbackTest = (clientIpStr == "127.0.0.1" ||
                                    (m_clientRunning.load() && clientIpStr == DetectRadminVpnIP()));
@@ -2756,29 +3813,28 @@ public:
             }
             closesocket(clientSock);
             m_srvClientTcp = INVALID_SOCKET;
-            PostMessageW(m_hwndMain, WM_APP_UPDATE_UI, 0, 0);
+            if (m_hwndMain) PostMessageW(m_hwndMain, WM_APP_UPDATE_UI, 0, 0);
         }
 
-        SecureZeroMemory(password.data(), password.size());
-        if (udpHandshakeListener.joinable()) udpHandshakeListener.join();
+        SecureZeroMemory(fallbackPassword.data(), fallbackPassword.size());
     }
 
     void ServerCaptureAndEncodeLoop() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
         DxgiScreenCapturer capturer;
         capturer.Initialize(1920, 1080);
 
         LowLatencyH264Encoder encoder;
         bool encoderReady = false;
+        bool lastPreferHevc = m_preferHevc.load();
 
-        std::vector<uint8_t> nv12Buffer, h264Stream;
         uint32_t frameId = 1, framesInSec = 0;
         uint64_t secTimer = NowMicros(), lastPingUs = 0;
 
         while (m_serverRunning) {
-            if (!m_clientAuthorized) { Sleep(15); continue; }
+            if (!m_clientAuthorized) { Sleep(10); continue; }
 
             uint64_t loopStartUs = NowMicros();
             if (loopStartUs - lastPingUs > 500000 && m_srvClientTcp != INVALID_SOCKET) {
@@ -2791,14 +3847,27 @@ public:
             }
 
             bool needIdr = m_forceIdrNextFrame.load();
+            bool wantHevc = m_preferHevc.load();
+            ComPtr<ID3D11Texture2D> nv12GpuTex;
             uint32_t capW = 0, capH = 0;
-            if (!capturer.CaptureToNv12(nv12Buffer, capW, capH, needIdr)) {
+
+            // Zero-Copy захват: пропускает дубликаты при AccumulatedFrames == 0
+            if (!capturer.CaptureGpuNv12(nv12GpuTex, capW, capH, needIdr)) {
+                uint64_t now = NowMicros();
+                if (now - secTimer >= 1000000ULL) {
+                    m_srvFps = framesInSec;
+                    framesInSec = 0;
+                    secTimer = now;
+                    if (m_hwndMain) PostMessageW(m_hwndMain, WM_APP_UPDATE_UI, 0, 0);
+                }
                 Sleep(1);
                 continue;
             }
 
-            if (!encoderReady || encoder.GetWidth() != capW || encoder.GetHeight() != capH) {
-                encoderReady = encoder.Initialize(capW, capH, 60);
+            if (!encoderReady || encoder.GetWidth() != capW || encoder.GetHeight() != capH || wantHevc != lastPreferHevc) {
+                lastPreferHevc = wantHevc;
+                encoderReady = encoder.Initialize(capW, capH, 60, capturer.GetDxgiDeviceManager(), wantHevc);
+                m_gpuZeroCopyActive = encoder.IsHardwareGpu();
                 needIdr = true;
             }
             if (!encoderReady) { Sleep(10); continue; }
@@ -2809,50 +3878,32 @@ public:
             }
 
             uint64_t encStartUs = NowMicros();
+            std::vector<uint8_t> bitStream;
             bool isKeyFrame = false;
-            if (encoder.EncodeFrame(nv12Buffer, h264Stream, isKeyFrame) && !h264Stream.empty()) {
+            if (encoder.EncodeGpuFrame(nv12GpuTex.Get(), capturer.GetDevice(), capturer.GetContext(), bitStream, isKeyFrame) &&
+                !bitStream.empty()) {
                 uint32_t encElapsedUs = (uint32_t)(NowMicros() - encStartUs);
                 m_srvEncodeUs = encElapsedUs;
 
-                sockaddr_in targetAddr = {};
-                bool canSendUdp = false;
+                OutboundEncodedFrame outPkt;
+                outPkt.frameId = frameId++;
+                outPkt.flags = (isKeyFrame ? VID_FLAG_KEYFRAME : 0) | (encoder.IsHevc() ? VID_FLAG_HEVC : 0);
+                outPkt.width = (uint16_t)capW;
+                outPkt.height = (uint16_t)capH;
+                outPkt.encodeUs = encElapsedUs;
+                outPkt.captureQpcUs = loopStartUs;
+                outPkt.bitstream = std::move(bitStream);
+
                 {
-                    std::lock_guard<std::mutex> lock(m_srvClientUdpMutex);
-                    targetAddr = m_srvClientUdpAddr;
-                    canSendUdp = m_hasClientUdpAddr;
-                }
-
-                if (canSendUdp) {
-                    size_t totalBytes = h264Stream.size();
-                    uint16_t totalChunks = (uint16_t)((totalBytes + MAX_UDP_PAYLOAD - 1) / MAX_UDP_PAYLOAD);
-                    uint8_t packetBuf[sizeof(UdpVideoHeader) + MAX_UDP_PAYLOAD];
-
-                    for (uint16_t idx = 0; idx < totalChunks; ++idx) {
-                        size_t offset = (size_t)idx * MAX_UDP_PAYLOAD;
-                        uint16_t chunkLen = (uint16_t)std::min<size_t>(MAX_UDP_PAYLOAD, totalBytes - offset);
-
-                        auto* vHdr = reinterpret_cast<UdpVideoHeader*>(packetBuf);
-                        vHdr->magic = MAGIC_VIDEO;
-                        vHdr->sessionToken = m_activeUdpToken;
-                        vHdr->frameId = frameId;
-                        vHdr->chunkIdx = idx;
-                        vHdr->totalChunks = totalChunks;
-                        vHdr->flags = isKeyFrame ? 0x01 : 0x00;
-                        vHdr->width = (uint16_t)capW;
-                        vHdr->height = (uint16_t)capH;
-                        vHdr->encodeUs = encElapsedUs;
-                        vHdr->captureQpcUs = loopStartUs;
-                        vHdr->payloadSize = chunkLen;
-
-                        memcpy(packetBuf + sizeof(UdpVideoHeader), h264Stream.data() + offset, chunkLen);
-                        sendto(m_srvVideoUdp, (const char*)packetBuf, sizeof(UdpVideoHeader) + chunkLen,
-                               0, (sockaddr*)&targetAddr, sizeof(targetAddr));
-
-                        if ((idx & 15) == 15) MicroSpinWait(80);
+                    std::lock_guard<std::mutex> qlock(m_netQueueMutex);
+                    if (m_netOutQueue.size() >= 2) {
+                        m_netOutQueue.clear();
+                        m_forceIdrNextFrame = true;
                     }
-                    frameId++;
-                    framesInSec++;
+                    m_netOutQueue.push_back(std::move(outPkt));
                 }
+                m_netQueueCv.notify_one();
+                framesInSec++;
             }
 
             uint64_t now = NowMicros();
@@ -2860,16 +3911,17 @@ public:
                 m_srvFps = framesInSec;
                 framesInSec = 0;
                 secTimer = now;
-                PostMessageW(m_hwndMain, WM_APP_UPDATE_UI, 0, 0);
+                if (m_hwndMain) PostMessageW(m_hwndMain, WM_APP_UPDATE_UI, 0, 0);
             }
         }
 
+        encoder.Shutdown();
         capturer.Shutdown();
         CoUninitialize();
     }
 
     // ========================================================================
-    // КЛИЕНТСКАЯ ЛОГИКА
+    // КЛИЕНТСКАЯ ЛОГИКА (4MB RING BUFFERS + TCP_NODELAY + НЕБЛОКИРУЮЩИЙ UDP)
     // ========================================================================
     void ScanNetworkForServers() {
         if (m_scanInProgress.exchange(true)) return;
@@ -2958,8 +4010,7 @@ public:
         }
 
         SOCKET tcpSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        BOOL noDelay = TRUE;
-        setsockopt(tcpSock, IPPROTO_TCP, TCP_NODELAY, (const char*)&noDelay, sizeof(noDelay));
+        ConfigureLowLatencySocket(tcpSock, true, false);
 
         sockaddr_in srvAddr = {};
         srvAddr.sin_family = AF_INET;
@@ -2972,10 +4023,10 @@ public:
             return;
         }
 
+        ConfigureLowLatencySocket(tcpSock, true, true);
+
         SOCKET udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        int rcvBuf = 8 * 1024 * 1024;
-        setsockopt(udpSock, SOL_SOCKET, SO_RCVBUF, (const char*)&rcvBuf, sizeof(rcvBuf));
-        DisableUdpConnReset(udpSock);
+        ConfigureLowLatencySocket(udpSock, false, true);
 
         sockaddr_in localUdp = { AF_INET, 0 };
         localUdp.sin_addr.s_addr = INADDR_ANY;
@@ -3169,7 +4220,9 @@ public:
 
     void ClientUdpVideoLoop(sockaddr_in srvUdpAddr) {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        DWORD mmcssIdx = 0;
+        HANDLE hMmcss = AvSetMmThreadCharacteristicsW(L"Games", &mmcssIdx);
 
         #pragma pack(push, 1)
         struct UdpHello { uint32_t magic; uint64_t token; } hello = { MAGIC_VIDEO, m_cliUdpToken };
@@ -3196,8 +4249,11 @@ public:
         bool waitingForKeyframe = true;
         uint64_t fpsTimer = NowMicros(), lastHelloUs = NowMicros();
 
-        DWORD rcvTimeoutMs = 150;
-        setsockopt(m_cliUdpSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcvTimeoutMs, sizeof(rcvTimeoutMs));
+        auto SendFastUdpPli = [&](uint32_t fid) {
+            UdpPliPacket pli = { MAGIC_VIDEO_PLI, m_cliUdpToken, fid };
+            sendto(m_cliUdpSock, (const char*)&pli, sizeof(pli), 0, (sockaddr*)&srvUdpAddr, sizeof(srvUdpAddr));
+            RequestServerKeyframe();
+        };
 
         while (m_clientRunning) {
             sockaddr_in from = {};
@@ -3206,10 +4262,14 @@ public:
 
             uint64_t now = NowMicros();
             if (r <= 0) {
+                if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                    WaitSocketReady(m_cliUdpSock, false, 120);
+                }
+                now = NowMicros();
                 if (now - lastHelloUs > 350000ULL) {
                     lastHelloUs = now;
                     sendto(m_cliUdpSock, (const char*)&hello, sizeof(hello), 0, (sockaddr*)&srvUdpAddr, sizeof(srvUdpAddr));
-                    RequestServerKeyframe();
+                    if (waitingForKeyframe) SendFastUdpPli(expectedFrameId);
                 }
                 continue;
             }
@@ -3223,7 +4283,7 @@ public:
             if (hdr->frameId != currentFrame.frameId) {
                 if (currentFrame.frameId != 0 && currentFrame.receivedChunks < currentFrame.totalChunks) {
                     waitingForKeyframe = true;
-                    RequestServerKeyframe();
+                    SendFastUdpPli(currentFrame.frameId);
                 }
                 currentFrame.frameId = hdr->frameId;
                 currentFrame.totalChunks = hdr->totalChunks;
@@ -3248,10 +4308,11 @@ public:
             }
 
             if (currentFrame.receivedChunks == currentFrame.totalChunks) {
-                bool isIdr = (currentFrame.flags & 0x01) != 0;
+                bool isIdr = (currentFrame.flags & VID_FLAG_KEYFRAME) != 0;
+                bool isHevc = (currentFrame.flags & VID_FLAG_HEVC) != 0;
                 if (!isIdr && expectedFrameId != 0 && currentFrame.frameId != expectedFrameId) {
                     waitingForKeyframe = true;
-                    RequestServerKeyframe();
+                    SendFastUdpPli(currentFrame.frameId);
                 }
 
                 if (isIdr || !waitingForKeyframe) {
@@ -3261,16 +4322,16 @@ public:
 
                     uint64_t decStart = NowMicros();
                     if (decoder.DecodeAccessUnit(currentFrame.buffer.data(), currentFrame.buffer.size(),
-                                                 currentFrame.width, currentFrame.height, decodedFrame)) {
+                                                 currentFrame.width, currentFrame.height, isHevc, decodedFrame)) {
                         m_cliDecodeUs = (uint32_t)(NowMicros() - decStart);
                         m_renderer.RenderFrame(decodedFrame);
                         fpsCounter++;
                     } else {
                         waitingForKeyframe = true;
-                        RequestServerKeyframe();
+                        SendFastUdpPli(currentFrame.frameId);
                     }
                 } else {
-                    RequestServerKeyframe();
+                    SendFastUdpPli(currentFrame.frameId);
                 }
                 currentFrame.frameId = 0;
             }
@@ -3282,13 +4343,15 @@ public:
                 if (m_hwndMain) PostMessageW(m_hwndMain, WM_APP_UPDATE_UI, 0, 0);
             }
         }
+
+        if (hMmcss) AvRevertMmThreadCharacteristics(hMmcss);
         CoUninitialize();
     }
 
     void RequestServerKeyframe() {
         if (!m_clientRunning || m_cliTcpSock == INVALID_SOCKET) return;
         uint64_t now = NowMicros();
-        if (now - m_lastIdrReqUs < 120000ULL) return;
+        if (now - m_lastIdrReqUs < 100000ULL) return;
         m_lastIdrReqUs = now;
         ControlHeader hdr = { MAGIC_CONTROL, CTRL_REQ_IDR, 0 };
         std::lock_guard<std::mutex> lock(m_cliTcpSendMutex);
@@ -3377,7 +4440,7 @@ public:
     }
 
     // ========================================================================
-    // АДАПТИВНАЯ КОМПОНОВКА, КНОПКИ И ВЗАИМОДЕЙСТВИЕ В ГЛАВНОМ МЕНЮ
+    // АДАПТИВНАЯ КОМПОНОВКА, ВКЛАДКА "SECURITY & STARTUP" И КНОПКИ МЕНЮ
     // ========================================================================
     void InitCanvasWidgets() {
         m_buttons[0] = { IDC_BTN_SRV_TOGGLE,   {}, L"Запустить сервер",                  BTN_VAR_PRIMARY_GREEN, true };
@@ -3386,25 +4449,111 @@ public:
         m_buttons[3] = { IDC_BTN_CLI_SCAN,     {}, L"Поиск серверов в сети Radmin VPN",  BTN_VAR_SECONDARY,     true };
         m_buttons[4] = { IDC_BTN_CLI_CONNECT,  {}, L"Подключиться",                      BTN_VAR_PRIMARY_BLUE,  true };
         m_buttons[5] = { IDC_BTN_CLI_SENDFILE, {}, L"Отправить файл...",                 BTN_VAR_SECONDARY,     false };
+        m_buttons[6] = { IDC_TAB_HOST_STREAM,  {}, L"Трансляция",                        BTN_VAR_PRIMARY_BLUE,  true };
+        m_buttons[7] = { IDC_TAB_HOST_SEC,     {}, L"Безопасность и Автозапуск",         BTN_VAR_SECONDARY,     true };
+        m_buttons[8] = { IDC_BTN_SEC_APPLY,    {}, L"Сохранить и применить (DPAPI)",     BTN_VAR_PRIMARY_GREEN, true };
 
-        m_autoMinToggle.label = L"Сворачивать панель при подключении клиента";
+        m_autoMinToggle.label   = L"Сворачивать панель при подключении клиента";
         m_autoMinToggle.checked = false;
-        m_autoMinToggle.knobT = 0.0f;
+        m_autoMinToggle.knobT   = 0.0f;
+
+        m_autoStartToggle.label   = L"Запускать хост автоматически с Windows (Service)";
+        m_autoStartToggle.checked = false;
+        m_autoStartToggle.knobT   = 0.0f;
+
+        m_hevcToggle.label   = L"Предпочитать аппаратный кодек HEVC (H.265)";
+        m_hevcToggle.checked = false;
+        m_hevcToggle.knobT   = 0.0f;
 
         RefreshButtonVisualStates();
     }
 
+    void SwitchHostTab(int tabIdx) {
+        m_hostActiveTab = (tabIdx == 1) ? 1 : 0;
+        m_secStatusText.clear();
+
+        int showStream = (m_hostActiveTab == 0) ? SW_SHOW : SW_HIDE;
+        int showSec    = (m_hostActiveTab == 1) ? SW_SHOW : SW_HIDE;
+        if (IsWindow(m_editSrvName))   ShowWindow(m_editSrvName, showStream);
+        if (IsWindow(m_editSrvPass))   ShowWindow(m_editSrvPass, showStream);
+        if (IsWindow(m_editSrvPort))   ShowWindow(m_editSrvPort, showStream);
+        if (IsWindow(m_editSecCurPin)) ShowWindow(m_editSecCurPin, showSec);
+        if (IsWindow(m_editSecConnPw)) ShowWindow(m_editSecConnPw, showSec);
+        if (IsWindow(m_editSecNewPin)) ShowWindow(m_editSecNewPin, showSec);
+
+        RefreshButtonVisualStates();
+        RelayoutMainWindow();
+    }
+
+    void ApplySecurityTabChanges() {
+        LoadPersistentConfigIntoState();
+        wchar_t curPin[128] = {}, newConnPw[128] = {}, newCtrlPin[128] = {};
+        int curLen  = GetWindowTextW(m_editSecCurPin, curPin, _countof(curPin));
+        int connLen = GetWindowTextW(m_editSecConnPw, newConnPw, _countof(newConnPw));
+        int newLen  = GetWindowTextW(m_editSecNewPin, newCtrlPin, _countof(newCtrlPin));
+
+        if (m_configLoaded && (curLen < 1 || !VerifyRuntimeSessionPin(curPin, (size_t)curLen))) {
+            m_secStatusOk = false;
+            m_secStatusText = L"Ошибка: неверный текущий пароль управления сессией!";
+            SetWindowTextW(m_editSecCurPin, L"");
+            SetFocus(m_editSecCurPin);
+            SecureZeroMemory(curPin, sizeof(curPin));
+            SecureZeroMemory(newConnPw, sizeof(newConnPw));
+            SecureZeroMemory(newCtrlPin, sizeof(newCtrlPin));
+            return;
+        }
+
+        if (connLen < 1) {
+            m_secStatusOk = false;
+            m_secStatusText = L"Укажите непустой пароль подключения зрителя!";
+            SecureZeroMemory(curPin, sizeof(curPin));
+            SecureZeroMemory(newConnPw, sizeof(newConnPw));
+            SecureZeroMemory(newCtrlPin, sizeof(newCtrlPin));
+            return;
+        }
+
+        bool wantAutoStart = m_autoStartToggle.checked;
+        bool wantHevc = m_hevcToggle.checked;
+        const wchar_t* ctrlToStore = (newLen > 0) ? newCtrlPin : (!m_configLoaded ? curPin : nullptr);
+        size_t ctrlToStoreLen = (newLen > 0) ? (size_t)newLen : (!m_configLoaded ? (size_t)curLen : 0);
+
+        if (!SaveNewCredentialsToDpapi(newConnPw, ctrlToStore, ctrlToStoreLen, wantAutoStart, wantHevc)) {
+            m_secStatusOk = false;
+            m_secStatusText = L"Ошибка сохранения DPAPI config.dat!";
+        } else {
+            bool scmOk = ServiceManagerHelper::ApplyServiceStartupMode(wantAutoStart, m_hwndMain);
+            if (m_remoteServiceAttached.load()) {
+                IpcResponsePacket resp = {};
+                SendIpcRequest(IPC_CMD_RELOAD_CONFIG, (newLen > 0) ? newCtrlPin : curPin, resp, 1000);
+            }
+            SyncUiControlsFromConfig();
+            SetWindowTextW(m_editSecCurPin, L"");
+            SetWindowTextW(m_editSecNewPin, L"");
+            m_secStatusOk = true;
+            m_secStatusText = scmOk
+                ? L"Сохранено в config.dat (DPAPI) · Служба Windows обновлена!"
+                : L"Сохранено в config.dat (DPAPI) · Для SCM требуются права администратора.";
+        }
+
+        SecureZeroMemory(curPin, sizeof(curPin));
+        SecureZeroMemory(newConnPw, sizeof(newConnPw));
+        SecureZeroMemory(newCtrlPin, sizeof(newCtrlPin));
+    }
+
     void RefreshButtonVisualStates() {
-        bool srvRun  = m_serverRunning.load();
-        bool srvAuth = m_clientAuthorized.load();
-        bool cliRun  = m_clientRunning.load();
+        bool srvRun   = m_serverRunning.load();
+        bool srvAuth  = m_clientAuthorized.load();
+        bool cliRun   = m_clientRunning.load();
         bool scanning = m_scanInProgress.load();
+        bool onStreamTab = (m_hostActiveTab == 0);
 
         m_buttons[0].text    = srvRun ? L"Остановить сервер" : L"Запустить сервер";
         m_buttons[0].variant = srvRun ? BTN_VAR_DANGER : BTN_VAR_PRIMARY_GREEN;
+        m_buttons[0].enabled = onStreamTab;
 
-        m_buttons[2].enabled = (srvRun && srvAuth);
-        m_buttons[2].variant = (srvRun && srvAuth) ? BTN_VAR_PRIMARY_BLUE : BTN_VAR_SECONDARY;
+        m_buttons[1].enabled = onStreamTab;
+        m_buttons[2].enabled = onStreamTab && (srvRun && srvAuth && !m_remoteServiceAttached.load());
+        m_buttons[2].variant = (srvRun && srvAuth && !m_remoteServiceAttached.load()) ? BTN_VAR_PRIMARY_BLUE : BTN_VAR_SECONDARY;
 
         m_buttons[3].text    = scanning ? L"Поиск серверов в сети..." : L"Поиск серверов в сети Radmin VPN";
         m_buttons[3].enabled = !scanning;
@@ -3414,6 +4563,10 @@ public:
 
         m_buttons[5].enabled = cliRun;
         m_buttons[5].variant = cliRun ? BTN_VAR_PRIMARY_BLUE : BTN_VAR_SECONDARY;
+
+        m_buttons[6].variant = (m_hostActiveTab == 0) ? BTN_VAR_PRIMARY_BLUE : BTN_VAR_SECONDARY;
+        m_buttons[7].variant = (m_hostActiveTab == 1) ? BTN_VAR_PRIMARY_BLUE : BTN_VAR_SECONDARY;
+        m_buttons[8].enabled = !onStreamTab;
 
         UpdateViewerTitle();
     }
@@ -3442,7 +4595,11 @@ public:
                                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
-        HWND edits[] = { m_editSrvName, m_editSrvPass, m_editSrvPort, m_editCliIp, m_editCliPort, m_editCliPass };
+        HWND edits[] = {
+            m_editSrvName, m_editSrvPass, m_editSrvPort,
+            m_editSecCurPin, m_editSecConnPw, m_editSecNewPin,
+            m_editCliIp, m_editCliPort, m_editCliPass
+        };
         for (HWND h : edits) if (h) SendMessageW(h, WM_SETFONT, (WPARAM)newEditFont, TRUE);
         if (m_listHosts) {
             SendMessageW(m_listHosts, WM_SETFONT, (WPARAM)newListFont, TRUE);
@@ -3487,11 +4644,11 @@ public:
 
         int editInsetX = Si(9);
         int editInsetY = Si(6);
-        float rowH = S(32);
-        float rowStep = S(40);
-        float btnH = S(34);
+        float rowH = S(31);
+        float rowStep = S(38);
+        float btnH = S(33);
 
-        HDWP hdwp = BeginDeferWindowPos(10);
+        HDWP hdwp = BeginDeferWindowPos(12);
         auto PlaceInput = [&](size_t idx, HWND hEdit, const std::wstring& lbl,
                               float x, float y, float lblW, float boxW) {
             m_inputFrames[idx].hwnd = hEdit;
@@ -3508,32 +4665,61 @@ public:
             }
         };
 
-        // --- ЛЕВАЯ КАРТОЧКА: СЕРВЕР ---
+        // --- ЛЕВАЯ КАРТОЧКА: СЕРВЕР + ПЕРЕКЛЮЧАТЕЛЬ ВКЛАДОК ---
         float sx = leftX + pad;
-        float sy = cardTop + S(52);
-        float srvLblW = std::min(S(165), sw * 0.45f);
+        float sy = cardTop + S(48);
+        float tabGap = S(8);
+        float tab1W = sw * 0.36f;
+        float tab2W = sw - tab1W - tabGap;
+        float tabH = S(28);
+        m_buttons[6].rect = D2D1::RectF(sx, sy, sx + tab1W, sy + tabH);
+        m_buttons[7].rect = D2D1::RectF(sx + tab1W + tabGap, sy, sx + sw, sy + tabH);
+        sy += tabH + S(12);
+
+        float srvLblW = std::min(S(172), sw * 0.46f);
         float srvBoxW = sw - srvLblW - S(8);
+        float toggleH = S(23);
+        float trackW = S(38), trackH = S(19);
 
-        PlaceInput(0, m_editSrvName, L"Имя машины / сервера:", sx, sy, srvLblW, srvBoxW); sy += rowStep;
-        PlaceInput(1, m_editSrvPass, L"Пароль доступа:",       sx, sy, srvLblW, srvBoxW); sy += rowStep;
-        PlaceInput(2, m_editSrvPort, L"Порт (TCP + UDP):",     sx, sy, srvLblW, srvBoxW); sy += rowStep;
+        float streamY = sy;
+        PlaceInput(0, m_editSrvName, L"Имя машины / сервера:", sx, streamY, srvLblW, srvBoxW); streamY += rowStep;
+        PlaceInput(1, m_editSrvPass, L"Пароль зрителя (DPAPI):", sx, streamY, srvLblW, srvBoxW); streamY += rowStep;
+        PlaceInput(2, m_editSrvPort, L"Порт (TCP + UDP):",     sx, streamY, srvLblW, srvBoxW); streamY += rowStep;
 
-        float toggleH = S(24);
-        float trackW = S(38), trackH = S(20);
-        m_autoMinToggle.hitRect = D2D1::RectF(sx, sy, sx + sw, sy + toggleH);
-        m_autoMinToggle.trackRect = D2D1::RectF(sx, sy + (toggleH - trackH) * 0.5f,
-                                                sx + trackW, sy + (toggleH + trackH) * 0.5f);
-        sy += toggleH + S(12);
+        m_autoMinToggle.hitRect = D2D1::RectF(sx, streamY, sx + sw, streamY + toggleH);
+        m_autoMinToggle.trackRect = D2D1::RectF(sx, streamY + (toggleH - trackH) * 0.5f,
+                                                sx + trackW, streamY + (toggleH + trackH) * 0.5f);
+        streamY += toggleH + S(10);
 
         float halfW = (sw - S(10)) * 0.5f;
-        m_buttons[0].rect = D2D1::RectF(sx, sy, sx + halfW, sy + btnH);
-        m_buttons[1].rect = D2D1::RectF(sx + halfW + S(10), sy, sx + sw, sy + btnH);
-        sy += btnH + S(10);
+        m_buttons[0].rect = D2D1::RectF(sx, streamY, sx + halfW, streamY + btnH);
+        m_buttons[1].rect = D2D1::RectF(sx + halfW + S(10), streamY, sx + sw, streamY + btnH);
+        streamY += btnH + S(9);
 
-        m_buttons[2].rect = D2D1::RectF(sx, sy, sx + sw, sy + btnH);
-        sy += btnH + S(14);
+        m_buttons[2].rect = D2D1::RectF(sx, streamY, sx + sw, streamY + btnH);
+        streamY += btnH + S(12);
 
-        m_srvStatusBoxRect = D2D1::RectF(sx, sy, sx + sw, std::max(sy + S(70), cardTop + cardH - pad));
+        // Вкладка 2: Security & Startup
+        float secY = sy;
+        PlaceInput(6, m_editSecCurPin, L"Текущий пароль сессии:", sx, secY, srvLblW, srvBoxW); secY += rowStep;
+        PlaceInput(7, m_editSecConnPw, L"Новый пароль зрителя:",  sx, secY, srvLblW, srvBoxW); secY += rowStep;
+        PlaceInput(8, m_editSecNewPin, L"Новый пароль сессии:",   sx, secY, srvLblW, srvBoxW); secY += rowStep;
+
+        m_autoStartToggle.hitRect = D2D1::RectF(sx, secY, sx + sw, secY + toggleH);
+        m_autoStartToggle.trackRect = D2D1::RectF(sx, secY + (toggleH - trackH) * 0.5f,
+                                                  sx + trackW, secY + (toggleH + trackH) * 0.5f);
+        secY += toggleH + S(6);
+
+        m_hevcToggle.hitRect = D2D1::RectF(sx, secY, sx + sw, secY + toggleH);
+        m_hevcToggle.trackRect = D2D1::RectF(sx, secY + (toggleH - trackH) * 0.5f,
+                                             sx + trackW, secY + (toggleH + trackH) * 0.5f);
+        secY += toggleH + S(10);
+
+        m_buttons[8].rect = D2D1::RectF(sx, secY, sx + sw, secY + btnH);
+        secY += btnH + S(26);
+
+        float statusTop = (m_hostActiveTab == 0) ? streamY : secY;
+        m_srvStatusBoxRect = D2D1::RectF(sx, statusTop, sx + sw, std::max(statusTop + S(64), cardTop + cardH - pad));
 
         // --- ПРАВАЯ КАРТОЧКА: КЛИЕНТ ---
         float cx = rightX + pad;
@@ -3585,8 +4771,17 @@ public:
         InvalidateRect(m_hwndMain, nullptr, FALSE);
     }
 
+    bool IsMainButtonVisible(int id) const {
+        if (id == IDC_BTN_SRV_TOGGLE || id == IDC_BTN_SRV_TRAY || id == IDC_BTN_SRV_SENDFILE)
+            return m_hostActiveTab == 0;
+        if (id == IDC_BTN_SEC_APPLY)
+            return m_hostActiveTab == 1;
+        return true;
+    }
+
     int HitTestMainButton(POINT pt) const {
         for (const auto& b : m_buttons) {
+            if (!IsMainButtonVisible(b.id)) continue;
             if (b.enabled && pt.x >= b.rect.left && pt.x <= b.rect.right &&
                 pt.y >= b.rect.top && pt.y <= b.rect.bottom) {
                 return b.id;
@@ -3595,15 +4790,33 @@ public:
         return -1;
     }
 
-    bool HitTestAutoMinToggle(POINT pt) const {
-        const auto& r = m_autoMinToggle.hitRect;
-        return pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom;
+    int HitTestMainToggle(POINT pt) const {
+        auto InRect = [&](const D2D1_RECT_F& r) {
+            return pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom;
+        };
+        if (m_hostActiveTab == 0) {
+            if (InRect(m_autoMinToggle.hitRect)) return 0;
+        } else {
+            if (InRect(m_autoStartToggle.hitRect)) return 1;
+            if (InRect(m_hevcToggle.hitRect)) return 2;
+        }
+        return -1;
     }
 
     void OnMainCanvasButtonClick(int id) {
         switch (id) {
+        case IDC_TAB_HOST_STREAM:
+            SwitchHostTab(0);
+            break;
+        case IDC_TAB_HOST_SEC:
+            SwitchHostTab(1);
+            break;
+        case IDC_BTN_SEC_APPLY:
+            ApplySecurityTabChanges();
+            break;
         case IDC_BTN_SRV_TOGGLE:
-            if (!m_serverRunning) StartServerWithPinPrompt(); else StopServer();
+            if (!m_serverRunning) StartServerWithPinPrompt();
+            else                  RequestAuthenticatedStopServer();
             break;
         case IDC_BTN_SRV_TRAY:
             ShowInTray(true);
@@ -3621,6 +4834,28 @@ public:
             PromptAndSendFile(false);
             break;
         }
+    }
+
+    void DrawToggleSwitch(D2DOffscreenTarget& target, ID2D1DCRenderTarget* rt, const CanvasToggle& tgl, float scale) {
+        const auto& tr = tgl.trackRect;
+        float r = (tr.bottom - tr.top) * 0.5f;
+        D2D1_COLOR_F trackCol = LerpColor(HexColor(0x1E293B), HexColor(0x10B981), tgl.knobT);
+        D2D1_COLOR_F trackBdr = LerpColor(HexColor(0x334155), HexColor(0x34D399, 0.7f), tgl.knobT);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(tr, r, r), target.Brush(trackCol));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(tr, r, r), target.Brush(trackBdr), 1.0f * scale);
+
+        float knobR = r - 3.0f * scale;
+        float minX = tr.left + r;
+        float maxX = tr.right - r;
+        float knobX = minX + (maxX - minX) * tgl.knobT;
+        float knobY = (tr.top + tr.bottom) * 0.5f;
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, knobY), knobR, knobR),
+                        target.Brush(HexColor(0xF8FAFC)));
+
+        D2D1_RECT_F lblRect = D2D1::RectF(tr.right + 10.0f * scale, tgl.hitRect.top,
+                                          tgl.hitRect.right, tgl.hitRect.bottom);
+        D2D1_COLOR_F lblCol = LerpColor(HexColor(0x94A3B8), HexColor(0xE2E8F0), tgl.hoverT * 0.7f + tgl.knobT * 0.3f);
+        target.DrawTextBox(tgl.label, target.FmtLabel(), lblRect, lblCol);
     }
 
     void DrawStyledButton(D2DOffscreenTarget& target, ID2D1DCRenderTarget* rt, const CanvasButton& btn, float scale) {
@@ -3706,9 +4941,11 @@ public:
 static RemoteDesktopApp g_app;
 
 // ============================================================================
-// РЕАЛИЗАЦИЯ КАДРОВОГО ТИКА, ОТРИСОВКИ ГЛАВНОГО МЕНЮ И МОДАЛЬНОГО ДИАЛОГА PIN
+// РЕАЛИЗАЦИЯ КАДРОВОГО ТИКА, ОТРИСОВКИ ГЛАВНОГО МЕНЮ И МОДАЛЬНЫХ ОКОН
 // ============================================================================
 void RemoteDesktopApp::TickAndRenderUi(float dt) {
+    PollExternalServiceStatusIfNeeded();
+
     m_pulsePhase += dt * 3.4f;
     if (m_pulsePhase > 6.283185f) m_pulsePhase -= 6.283185f;
 
@@ -3717,6 +4954,7 @@ void RemoteDesktopApp::TickAndRenderUi(float dt) {
     m_srvCardGlow = SmoothApproach(m_srvCardGlow, srvTargetGlow, 9.0f, dt);
     m_cliCardGlow = SmoothApproach(m_cliCardGlow, cliTargetGlow, 9.0f, dt);
 
+    bool anyModal = m_modal.active || m_wizard.active;
     HWND focused = GetFocus();
     for (auto& inp : m_inputFrames) {
         float target = (inp.hwnd && focused == inp.hwnd) ? 1.0f : 0.0f;
@@ -3725,23 +4963,26 @@ void RemoteDesktopApp::TickAndRenderUi(float dt) {
     m_listFocusT = SmoothApproach(m_listFocusT, (m_listHosts && focused == m_listHosts) ? 1.0f : 0.0f, 16.0f, dt);
 
     for (auto& b : m_buttons) {
-        float hTarget = (b.enabled && m_hoveredBtnId == b.id && !m_modal.active) ? 1.0f : 0.0f;
-        float pTarget = (b.enabled && m_pressedBtnId == b.id && m_hoveredBtnId == b.id && !m_modal.active) ? 1.0f : 0.0f;
+        bool vis = IsMainButtonVisible(b.id);
+        float hTarget = (vis && b.enabled && m_hoveredBtnId == b.id && !anyModal) ? 1.0f : 0.0f;
+        float pTarget = (vis && b.enabled && m_pressedBtnId == b.id && m_hoveredBtnId == b.id && !anyModal) ? 1.0f : 0.0f;
         b.hoverT = SmoothApproach(b.hoverT, hTarget, 18.0f, dt);
         b.pressT = SmoothApproach(b.pressT, pTarget, 26.0f, dt);
     }
 
-    m_autoMinToggle.hoverT = SmoothApproach(m_autoMinToggle.hoverT, (m_hoveredToggle && !m_modal.active) ? 1.0f : 0.0f, 18.0f, dt);
-    m_autoMinToggle.knobT  = SmoothApproach(m_autoMinToggle.knobT, m_autoMinToggle.checked ? 1.0f : 0.0f, 20.0f, dt);
+    m_autoMinToggle.hoverT   = SmoothApproach(m_autoMinToggle.hoverT,   (m_hoveredToggleIdx == 0 && !anyModal) ? 1.0f : 0.0f, 18.0f, dt);
+    m_autoMinToggle.knobT    = SmoothApproach(m_autoMinToggle.knobT,    m_autoMinToggle.checked ? 1.0f : 0.0f, 20.0f, dt);
+    m_autoStartToggle.hoverT = SmoothApproach(m_autoStartToggle.hoverT, (m_hoveredToggleIdx == 1 && !anyModal) ? 1.0f : 0.0f, 18.0f, dt);
+    m_autoStartToggle.knobT  = SmoothApproach(m_autoStartToggle.knobT,  m_autoStartToggle.checked ? 1.0f : 0.0f, 20.0f, dt);
+    m_hevcToggle.hoverT      = SmoothApproach(m_hevcToggle.hoverT,      (m_hoveredToggleIdx == 2 && !anyModal) ? 1.0f : 0.0f, 18.0f, dt);
+    m_hevcToggle.knobT       = SmoothApproach(m_hevcToggle.knobT,       m_hevcToggle.checked ? 1.0f : 0.0f, 20.0f, dt);
 
     if (m_hwndMain && IsWindowVisible(m_hwndMain) && !IsIconic(m_hwndMain)) {
         RedrawWindow(m_hwndMain, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN | RDW_NOERASE);
     }
 
     if (m_modal.active && m_modal.hwnd && IsWindowVisible(m_modal.hwnd)) {
-        if (m_modal.shakeTimer > 0.0f) {
-            m_modal.shakeTimer = std::max(0.0f, m_modal.shakeTimer - dt);
-        }
+        if (m_modal.shakeTimer > 0.0f) m_modal.shakeTimer = std::max(0.0f, m_modal.shakeTimer - dt);
         for (auto& mb : m_modal.buttons) {
             float hTarget = (m_modal.hoveredBtnId == mb.id) ? 1.0f : 0.0f;
             float pTarget = (m_modal.pressedBtnId == mb.id && m_modal.hoveredBtnId == mb.id) ? 1.0f : 0.0f;
@@ -3749,6 +4990,22 @@ void RemoteDesktopApp::TickAndRenderUi(float dt) {
             mb.pressT = SmoothApproach(mb.pressT, pTarget, 26.0f, dt);
         }
         RedrawWindow(m_modal.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN | RDW_NOERASE);
+    }
+
+    if (m_wizard.active && m_wizard.hwnd && IsWindowVisible(m_wizard.hwnd)) {
+        if (m_wizard.shakeTimer > 0.0f) m_wizard.shakeTimer = std::max(0.0f, m_wizard.shakeTimer - dt);
+        for (auto& wf : m_wizard.frames) {
+            wf.focusT = SmoothApproach(wf.focusT, (wf.hwnd && focused == wf.hwnd) ? 1.0f : 0.0f, 16.0f, dt);
+        }
+        for (auto& wb : m_wizard.buttons) {
+            float hTarget = (m_wizard.hoveredBtnId == wb.id) ? 1.0f : 0.0f;
+            float pTarget = (m_wizard.pressedBtnId == wb.id && m_wizard.hoveredBtnId == wb.id) ? 1.0f : 0.0f;
+            wb.hoverT = SmoothApproach(wb.hoverT, hTarget, 18.0f, dt);
+            wb.pressT = SmoothApproach(wb.pressT, pTarget, 26.0f, dt);
+        }
+        m_wizard.autoStartToggle.hoverT = SmoothApproach(m_wizard.autoStartToggle.hoverT, m_wizard.hoveredToggle ? 1.0f : 0.0f, 18.0f, dt);
+        m_wizard.autoStartToggle.knobT  = SmoothApproach(m_wizard.autoStartToggle.knobT, m_wizard.autoStartToggle.checked ? 1.0f : 0.0f, 20.0f, dt);
+        RedrawWindow(m_wizard.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN | RDW_NOERASE);
     }
 }
 
@@ -3798,9 +5055,9 @@ void RemoteDesktopApp::PaintMainWindow(HWND hwnd) {
     float titleX = logoX + logoSize + 12.0f * scale;
     m_mainCanvas.DrawTextBox(L"Radmin Ultra RD", m_mainCanvas.FmtTitle(),
                              D2D1::RectF(titleX, 8.0f * scale, (float)w * 0.55f, 34.0f * scale), HexColor(0xF8FAFC));
-    m_mainCanvas.DrawTextBox(L"DXGI Capture · H.264 Low-Latency · UDP Stream · Encrypted File Transfer",
+    m_mainCanvas.DrawTextBox(L"Zero-Copy DXGI VRAM · H.264/HEVC LowDelayVBR · 4MB Non-Blocking UDP · DPAPI Service",
                              m_mainCanvas.FmtSubTitle(),
-                             D2D1::RectF(titleX, 34.0f * scale, (float)w * 0.58f, 54.0f * scale), HexColor(0x64748B));
+                             D2D1::RectF(titleX, 34.0f * scale, (float)w * 0.62f, 54.0f * scale), HexColor(0x64748B));
 
     float pillH = 28.0f * scale;
     float pillY = (m_headerRect.bottom - pillH) * 0.5f;
@@ -3876,7 +5133,7 @@ void RemoteDesktopApp::PaintMainWindow(HWND hwnd) {
                      m_mainCanvas.Brush(HexColor(0x1E293B)), 1.0f * scale);
 
         m_mainCanvas.DrawTextBox(cardTitle, m_mainCanvas.FmtCardTitle(),
-                                 D2D1::RectF(r.left + 18.0f * scale, r.top + 6.0f * scale, r.right - 140.0f * scale, hdrBottom),
+                                 D2D1::RectF(r.left + 18.0f * scale, r.top + 6.0f * scale, r.right - 150.0f * scale, hdrBottom),
                                  HexColor(0xF1F5F9));
 
         DrawBadgePill(m_mainCanvas, rt, r.right - 16.0f * scale, r.top + 24.0f * scale,
@@ -3891,11 +5148,11 @@ void RemoteDesktopApp::PaintMainWindow(HWND hwnd) {
                  HexColor(0x64748B), HexColor(0x182030), HexColor(0x28344B), HexColor(0x94A3B8), 0.0f);
     } else if (!srvAuth) {
         DrawCard(m_srvCardRect, m_srvCardGlow, HexColor(0xF59E0B, 0.7f),
-                 L"[1] Режим Хоста (Сервер)", L"Ожидание · PIN активен",
+                 L"[1] Режим Хоста (Сервер)", m_remoteServiceAttached.load() ? L"Служба активна" : L"Ожидание · Защищён",
                  HexColor(0xF59E0B), HexColor(0x2A1F0D), HexColor(0x784B10), HexColor(0xFCD34D), pulseWave);
     } else {
         DrawCard(m_srvCardRect, m_srvCardGlow, HexColor(0x10B981, 0.85f),
-                 L"[1] Режим Хоста (Сервер)", L"Активен · PIN защищён",
+                 L"[1] Режим Хоста (Сервер)", L"Zero-Copy Стрим",
                  HexColor(0x10B981), HexColor(0x0B291E), HexColor(0x065F46), HexColor(0x6EE7B7), pulseWave);
     }
 
@@ -3910,8 +5167,11 @@ void RemoteDesktopApp::PaintMainWindow(HWND hwnd) {
                  HexColor(0x38BDF8), HexColor(0x0C223B), HexColor(0x0369A1), HexColor(0x7DD3FC), pulseWave);
     }
 
-    // 3. Рамки полей ввода
-    for (const auto& inp : m_inputFrames) {
+    // 3. Рамки полей ввода (в зависимости от активной вкладки Хоста)
+    for (size_t i = 0; i < m_inputFrames.size(); ++i) {
+        if (i <= 2 && m_hostActiveTab != 0) continue;
+        if (i >= 6 && m_hostActiveTab != 1) continue;
+        const auto& inp = m_inputFrames[i];
         if (!inp.label.empty()) {
             m_mainCanvas.DrawTextBox(inp.label, m_mainCanvas.FmtLabel(), inp.labelRect, HexColor(0x94A3B8));
         }
@@ -3929,32 +5189,25 @@ void RemoteDesktopApp::PaintMainWindow(HWND hwnd) {
         rt->DrawRoundedRectangle(lr, m_mainCanvas.Brush(lbCol), (1.0f + 0.4f * m_listFocusT) * scale);
     }
 
-    // 5. Плавный переключатель "Сворачивать панель"
-    {
-        const auto& tr = m_autoMinToggle.trackRect;
-        float r = (tr.bottom - tr.top) * 0.5f;
-        D2D1_COLOR_F trackCol = LerpColor(HexColor(0x1E293B), HexColor(0x10B981), m_autoMinToggle.knobT);
-        D2D1_COLOR_F trackBdr = LerpColor(HexColor(0x334155), HexColor(0x34D399, 0.7f), m_autoMinToggle.knobT);
-        rt->FillRoundedRectangle(D2D1::RoundedRect(tr, r, r), m_mainCanvas.Brush(trackCol));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(tr, r, r), m_mainCanvas.Brush(trackBdr), 1.0f * scale);
-
-        float knobR = r - 3.0f * scale;
-        float minX = tr.left + r;
-        float maxX = tr.right - r;
-        float knobX = minX + (maxX - minX) * m_autoMinToggle.knobT;
-        float knobY = (tr.top + tr.bottom) * 0.5f;
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, knobY), knobR, knobR),
-                        m_mainCanvas.Brush(HexColor(0xF8FAFC)));
-
-        D2D1_RECT_F lblRect = D2D1::RectF(tr.right + 10.0f * scale, m_autoMinToggle.hitRect.top,
-                                          m_autoMinToggle.hitRect.right, m_autoMinToggle.hitRect.bottom);
-        D2D1_COLOR_F lblCol = LerpColor(HexColor(0x94A3B8), HexColor(0xE2E8F0), m_autoMinToggle.hoverT * 0.7f + m_autoMinToggle.knobT * 0.3f);
-        m_mainCanvas.DrawTextBox(m_autoMinToggle.label, m_mainCanvas.FmtLabel(), lblRect, lblCol);
+    // 5. Тумблеры активной вкладки
+    if (m_hostActiveTab == 0) {
+        DrawToggleSwitch(m_mainCanvas, rt, m_autoMinToggle, scale);
+    } else {
+        DrawToggleSwitch(m_mainCanvas, rt, m_autoStartToggle, scale);
+        DrawToggleSwitch(m_mainCanvas, rt, m_hevcToggle, scale);
+        if (!m_secStatusText.empty()) {
+            D2D1_RECT_F msgR = D2D1::RectF(m_buttons[8].rect.left, m_buttons[8].rect.bottom + 3.0f * scale,
+                                           m_buttons[8].rect.right, m_srvStatusBoxRect.top - 2.0f * scale);
+            m_mainCanvas.DrawTextBox(m_secStatusText, m_mainCanvas.FmtLabel(), msgR,
+                                     m_secStatusOk ? HexColor(0x34D399) : HexColor(0xF87171));
+        }
     }
 
     // 6. Кнопки
     for (const auto& btn : m_buttons) {
-        DrawStyledButton(m_mainCanvas, rt, btn, scale);
+        if (IsMainButtonVisible(btn.id)) {
+            DrawStyledButton(m_mainCanvas, rt, btn, scale);
+        }
     }
 
     // 7. Нижние панели телеметрии и статуса файлов
@@ -3981,22 +5234,23 @@ void RemoteDesktopApp::PaintMainWindow(HWND hwnd) {
         rt->DrawRoundedRectangle(sr, m_mainCanvas.Brush(HexColor(0x1C2538)), 1.0f * scale);
 
         std::wstringstream ss;
-        ss << L"Адрес Radmin VPN: " << Utf8ToWide(radminIpCopy) << L":" << m_serverPort << L"\n";
+        ss << L"Radmin VPN: " << Utf8ToWide(radminIpCopy) << L":" << m_serverPort
+           << (m_remoteServiceAttached.load() ? L" · [Windows Service IPC]" : L" · [IPC Pipe Активен]") << L"\n";
         if (!srvRun) {
-            ss << L"Статус: Сервер остановлен (выход без PIN-кода)\n";
+            ss << L"Статус: Хост остановлен · Конфиг зашифрован DPAPI (config.dat)\n";
         } else if (!srvAuth) {
-            ss << L"Статус: Ожидание клиента (Discovery UDP:" << DISCOVERY_UDP_PORT << L") · Выход защищён PIN-кодом\n";
+            ss << L"Статус: Ожидание зрителя (UDP:" << DISCOVERY_UDP_PORT << L") · Остановка по паролю сессии\n";
         } else {
-            ss << L"Клиент: " << Utf8ToWide(cliIpCopy)
-               << L" | Stream FPS: " << m_srvFps.load()
-               << L" | Enc: " << std::fixed << std::setprecision(1) << (m_srvEncodeUs.load() / 1000.0) << L"ms"
-               << L" | Dec: " << (m_srvClientDecodeUs.load() / 1000.0) << L"ms"
+            ss << L"Зритель: " << Utf8ToWide(cliIpCopy)
+               << L" | FPS: " << m_srvFps.load()
+               << L" | " << (m_gpuZeroCopyActive.load() ? L"GPU Zero-Copy: " : L"Enc: ")
+               << std::fixed << std::setprecision(1) << (m_srvEncodeUs.load() / 1000.0) << L"ms"
                << L" | RTT: " << (m_srvRttUs.load() / 1000.0) << L"ms\n";
         }
         ss << srvFileStr;
 
-        D2D1_RECT_F tr = D2D1::RectF(m_srvStatusBoxRect.left + 12.0f * scale, m_srvStatusBoxRect.top + 9.0f * scale,
-                                     m_srvStatusBoxRect.right - 12.0f * scale, m_srvStatusBoxRect.bottom - 10.0f * scale);
+        D2D1_RECT_F tr = D2D1::RectF(m_srvStatusBoxRect.left + 12.0f * scale, m_srvStatusBoxRect.top + 8.0f * scale,
+                                     m_srvStatusBoxRect.right - 12.0f * scale, m_srvStatusBoxRect.bottom - 8.0f * scale);
         m_mainCanvas.DrawTextBox(ss.str(), m_mainCanvas.FmtBody(), tr, HexColor(0x94A3B8));
 
         if (m_srvSendingFile.load() && srvPct > 0.0f && srvPct < 1.0f) {
@@ -4061,20 +5315,20 @@ void RemoteDesktopApp::PaintModalWindow(HWND hwnd) {
 
     UINT dpi = GetDpiForWindow(hwnd);
     float scale = (float)dpi / 96.0f;
-    bool isConfirm = (m_modal.mode == ModalPinMode::ConfirmExitHostSession);
+    bool isDanger = (m_modal.mode != ModalPinMode::VerifyStartHost);
 
     rt->Clear(HexColor(0x111723));
     D2D1_RECT_F outer = D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f);
     rt->DrawRectangle(outer, m_modal.canvas.Brush(HexColor(0x2B3852)), 1.0f * scale);
 
-    D2D1_COLOR_F accent = isConfirm ? HexColor(0xEF4444) : HexColor(0x10B981);
+    D2D1_COLOR_F accent = isDanger ? HexColor(0xEF4444) : HexColor(0x10B981);
     rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, (float)w, 3.5f * scale), m_modal.canvas.Brush(accent));
 
     float pad = 22.0f * scale;
     float iconSize = 32.0f * scale;
     D2D1_ROUNDED_RECT iconBox = D2D1::RoundedRect(D2D1::RectF(pad, 20.0f * scale, pad + iconSize, 20.0f * scale + iconSize),
                                                   8.0f * scale, 8.0f * scale);
-    D2D1_COLOR_F iconBg = isConfirm ? HexColor(0xEF4444, 0.16f) : HexColor(0x10B981, 0.16f);
+    D2D1_COLOR_F iconBg = isDanger ? HexColor(0xEF4444, 0.16f) : HexColor(0x10B981, 0.16f);
     rt->FillRoundedRectangle(iconBox, m_modal.canvas.Brush(iconBg));
     rt->DrawRoundedRectangle(iconBox, m_modal.canvas.Brush(accent), 1.1f * scale);
 
@@ -4086,12 +5340,12 @@ void RemoteDesktopApp::PaintModalWindow(HWND hwnd) {
     rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(lx, ly - 5.0f * scale), 3.2f * scale, 3.5f * scale),
                     m_modal.canvas.Brush(accent), 1.5f * scale);
 
-    std::wstring title = isConfirm
-        ? L"Подтверждение выхода из хост-сессии"
-        : L"PIN-код защиты активной сессии";
-    std::wstring subtitle = isConfirm
-        ? L"Хост-сессия активна. Введите заданный при запуске PIN-код, чтобы остановить сервер и выйти (Esc — отмена):"
-        : L"Задайте временный PIN-код (хранится только в ОЗУ на время этой сессии). Он потребуется для выхода из программы:";
+    std::wstring title = (m_modal.mode == ModalPinMode::VerifyStartHost)
+        ? L"Подтверждение запуска хоста"
+        : ((m_modal.mode == ModalPinMode::VerifyStopHost) ? L"Подтверждение остановки хоста" : L"Подтверждение выхода из хост-сессии");
+    std::wstring subtitle = (m_modal.mode == ModalPinMode::VerifyStartHost)
+        ? L"Введите пароль управления сессией (Session Control Password) для запуска сервера:"
+        : L"Введите пароль управления сессией (проверка SHA-256 по IPC) для остановки хоста:";
 
     m_modal.canvas.DrawTextBox(title, m_modal.canvas.FmtCardTitle(),
                                D2D1::RectF(pad + iconSize + 12.0f * scale, 18.0f * scale, (float)w - pad, 52.0f * scale),
@@ -4127,8 +5381,75 @@ void RemoteDesktopApp::PaintModalWindow(HWND hwnd) {
     EndPaint(hwnd, &ps);
 }
 
+void RemoteDesktopApp::PaintWizardWindow(HWND hwnd) {
+    PAINTSTRUCT ps = {};
+    HDC hdc = BeginPaint(hwnd, &ps);
+
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    uint32_t w = (uint32_t)std::max<LONG>(1, rc.right - rc.left);
+    uint32_t h = (uint32_t)std::max<LONG>(1, rc.bottom - rc.top);
+
+    ID2D1DCRenderTarget* rt = nullptr;
+    if (!m_wizard.canvas.BeginFrame(hwnd, w, h, &rt)) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
+    UINT dpi = GetDpiForWindow(hwnd);
+    float scale = (float)dpi / 96.0f;
+    float pad = 22.0f * scale;
+
+    rt->Clear(HexColor(0x111723));
+    rt->DrawRectangle(D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f),
+                      m_wizard.canvas.Brush(HexColor(0x2B3852)), 1.0f * scale);
+    rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, (float)w, 3.5f * scale),
+                      m_wizard.canvas.Brush(HexColor(0x3B82F6)));
+
+    m_wizard.canvas.DrawTextBox(L"Мастер первичной настройки · Radmin Ultra RD",
+                                m_wizard.canvas.FmtCardTitle(),
+                                D2D1::RectF(pad, 16.0f * scale, (float)w - pad, 46.0f * scale),
+                                HexColor(0xF8FAFC));
+    m_wizard.canvas.DrawTextBox(
+        L"Файл config.dat не найден. Задайте пароль подключения зрителя, пароль управления хостом и параметры автозапуска (шифрование Windows DPAPI):",
+        m_wizard.canvas.FmtBody(),
+        D2D1::RectF(pad, 48.0f * scale, (float)w - pad, 92.0f * scale),
+        HexColor(0x94A3B8));
+
+    float shakeX = (m_wizard.shakeTimer > 0.0f)
+        ? (std::sin(m_wizard.shakeTimer * 52.0f) * 6.0f * scale * (m_wizard.shakeTimer / 0.35f))
+        : 0.0f;
+
+    for (const auto& f : m_wizard.frames) {
+        m_wizard.canvas.DrawTextBox(f.label, m_wizard.canvas.FmtLabel(), f.labelRect, HexColor(0xCBD5E1));
+        D2D1_RECT_F er = f.rect;
+        er.left += shakeX; er.right += shakeX;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(er, 7.0f * scale, 7.0f * scale);
+        rt->FillRoundedRectangle(rr, m_wizard.canvas.Brush(HexColor(0x161D2C)));
+        D2D1_COLOR_F bCol = !m_wizard.errorText.empty() ? HexColor(0xEF4444)
+                          : LerpColor(HexColor(0x2B3852), HexColor(0x3B82F6), f.focusT);
+        rt->DrawRoundedRectangle(rr, m_wizard.canvas.Brush(bCol), 1.3f * scale);
+    }
+
+    DrawToggleSwitch(m_wizard.canvas, rt, m_wizard.autoStartToggle, scale);
+
+    if (!m_wizard.errorText.empty()) {
+        float errTop = m_wizard.autoStartToggle.hitRect.bottom + 6.0f * scale;
+        m_wizard.canvas.DrawTextBox(m_wizard.errorText, m_wizard.canvas.FmtLabel(),
+                                    D2D1::RectF(pad, errTop, (float)w - pad, errTop + 24.0f * scale),
+                                    HexColor(0xF87171));
+    }
+
+    for (const auto& wb : m_wizard.buttons) {
+        DrawStyledButton(m_wizard.canvas, rt, wb, scale);
+    }
+
+    m_wizard.canvas.EndFrameAndBlit(hdc, w, h);
+    EndPaint(hwnd, &ps);
+}
+
 // ============================================================================
-// ПРОЦЕДУРЫ ОКОН И МОДАЛЬНОГО ДИАЛОГА PIN
+// ПРОЦЕДУРЫ МОДАЛЬНЫХ ОКОН (ПАРОЛЬ СЕССИИ И МАСТЕР ПЕРВИЧНОЙ НАСТРОЙКИ)
 // ============================================================================
 LRESULT CALLBACK ModalPinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto HitModalBtn = [](POINT pt) -> int {
@@ -4145,36 +5466,19 @@ LRESULT CALLBACK ModalPinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         wchar_t pinBuf[128] = {};
         int len = GetWindowTextW(g_app.m_modal.hwndEdit, pinBuf, (int)_countof(pinBuf));
 
-        if (g_app.m_modal.mode == ModalPinMode::SetHostSessionPin) {
-            if (len < 1) {
-                g_app.m_modal.errorText = L"Введите непустой PIN-код или парольную фразу!";
-                g_app.m_modal.shakeTimer = 0.35f;
-                SetFocus(g_app.m_modal.hwndEdit);
-                SecureZeroMemory(pinBuf, sizeof(pinBuf));
-                return;
-            }
-            if (!g_app.SetRuntimeSessionPin(pinBuf, (size_t)len)) {
-                g_app.m_modal.errorText = L"Ошибка инициализации криптографии!";
-                g_app.m_modal.shakeTimer = 0.35f;
-                SecureZeroMemory(pinBuf, sizeof(pinBuf));
-                return;
-            }
+        if (len < 1 || !g_app.VerifyRuntimeSessionPin(pinBuf, (size_t)len)) {
+            g_app.m_modal.errorText = L"Неверный пароль управления сессией! Попробуйте снова или Esc.";
+            g_app.m_modal.shakeTimer = 0.35f;
+            SetWindowTextW(g_app.m_modal.hwndEdit, L"");
+            SetFocus(g_app.m_modal.hwndEdit);
             SecureZeroMemory(pinBuf, sizeof(pinBuf));
-            g_app.m_modal.confirmed = true;
-            g_app.m_modal.active = false;
-        } else {
-            if (len < 1 || !g_app.VerifyRuntimeSessionPin(pinBuf, (size_t)len)) {
-                g_app.m_modal.errorText = L"Неверный PIN-код сессии. Попробуйте ещё раз или нажмите Esc.";
-                g_app.m_modal.shakeTimer = 0.35f;
-                SetWindowTextW(g_app.m_modal.hwndEdit, L"");
-                SetFocus(g_app.m_modal.hwndEdit);
-                SecureZeroMemory(pinBuf, sizeof(pinBuf));
-                return;
-            }
-            SecureZeroMemory(pinBuf, sizeof(pinBuf));
-            g_app.m_modal.confirmed = true;
-            g_app.m_modal.active = false;
+            return;
         }
+
+        g_app.m_modal.verifiedPin.assign(pinBuf, (size_t)len);
+        SecureZeroMemory(pinBuf, sizeof(pinBuf));
+        g_app.m_modal.confirmed = true;
+        g_app.m_modal.active = false;
     };
 
     switch (msg) {
@@ -4299,8 +5603,281 @@ LRESULT CALLBACK ModalPinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+LRESULT CALLBACK WizardModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto HitWizBtn = [](POINT pt) -> int {
+        for (const auto& b : g_app.m_wizard.buttons) {
+            if (pt.x >= b.rect.left && pt.x <= b.rect.right && pt.y >= b.rect.top && pt.y <= b.rect.bottom)
+                return b.id;
+        }
+        return -1;
+    };
+    auto HitWizToggle = [](POINT pt) -> bool {
+        const auto& r = g_app.m_wizard.autoStartToggle.hitRect;
+        return pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom;
+    };
+
+    auto SubmitWizard = [hwnd]() {
+        wchar_t connPw[128] = {}, ctrlPw[128] = {};
+        int connLen = GetWindowTextW(g_app.m_wizard.editConnPw, connPw, _countof(connPw));
+        int ctrlLen = GetWindowTextW(g_app.m_wizard.editCtrlPw, ctrlPw, _countof(ctrlPw));
+
+        if (connLen < 1 || ctrlLen < 1) {
+            g_app.m_wizard.errorText = L"Заполните оба пароля (подключения и управления сессией)!";
+            g_app.m_wizard.shakeTimer = 0.35f;
+            SecureZeroMemory(connPw, sizeof(connPw));
+            SecureZeroMemory(ctrlPw, sizeof(ctrlPw));
+            return;
+        }
+
+        bool autoStart = g_app.m_wizard.autoStartToggle.checked;
+        if (!g_app.SaveNewCredentialsToDpapi(connPw, ctrlPw, (size_t)ctrlLen, autoStart, false)) {
+            g_app.m_wizard.errorText = L"Ошибка шифрования config.dat через Windows DPAPI!";
+            g_app.m_wizard.shakeTimer = 0.35f;
+            SecureZeroMemory(connPw, sizeof(connPw));
+            SecureZeroMemory(ctrlPw, sizeof(ctrlPw));
+            return;
+        }
+
+        if (autoStart) {
+            ServiceManagerHelper::ApplyServiceStartupMode(true, hwnd);
+        }
+
+        g_app.SyncUiControlsFromConfig();
+        SecureZeroMemory(connPw, sizeof(connPw));
+        SecureZeroMemory(ctrlPw, sizeof(ctrlPw));
+        g_app.m_wizard.confirmed = true;
+        g_app.m_wizard.active = false;
+    };
+
+    switch (msg) {
+    case WM_CTLCOLOREDIT: {
+        HDC hdc = (HDC)wParam;
+        SetTextColor(hdc, RGB(241, 245, 249));
+        SetBkColor(hdc, RGB(22, 29, 44));
+        static HBRUSH s_wizEditBrush = CreateSolidBrush(RGB(22, 29, 44));
+        return (LRESULT)s_wizEditBrush;
+    }
+    case WM_NCHITTEST: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        ScreenToClient(hwnd, &pt);
+        if (HitWizBtn(pt) != -1 || HitWizToggle(pt)) return HTCLIENT;
+        if (pt.y < 52) return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_PAINT:
+        g_app.PaintWizardWindow(hwnd);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_MOUSEMOVE: {
+        if (!g_app.m_wizard.trackingMouse) {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+            g_app.m_wizard.trackingMouse = true;
+        }
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        g_app.m_wizard.hoveredBtnId = HitWizBtn(pt);
+        g_app.m_wizard.hoveredToggle = (g_app.m_wizard.hoveredBtnId == -1) && HitWizToggle(pt);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_app.m_wizard.trackingMouse = false;
+        g_app.m_wizard.hoveredBtnId = -1;
+        g_app.m_wizard.hoveredToggle = false;
+        return 0;
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        int hit = HitWizBtn(pt);
+        g_app.m_wizard.hoveredBtnId = hit;
+        g_app.m_wizard.hoveredToggle = (hit == -1) && HitWizToggle(pt);
+        if (hit != -1) { g_app.m_wizard.pressedBtnId = hit; SetCapture(hwnd); }
+        else if (g_app.m_wizard.hoveredToggle) { g_app.m_wizard.pressedToggle = true; SetCapture(hwnd); }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        int relBtn = HitWizBtn(pt);
+        bool relTgl = (relBtn == -1) && HitWizToggle(pt);
+        int pressedBtn = g_app.m_wizard.pressedBtnId;
+        bool pressedTgl = g_app.m_wizard.pressedToggle;
+        g_app.m_wizard.pressedBtnId = -1;
+        g_app.m_wizard.pressedToggle = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+
+        if (pressedBtn != -1 && pressedBtn == relBtn) {
+            if (pressedBtn == IDC_WIZ_BTN_SAVE) {
+                SubmitWizard();
+            } else if (pressedBtn == IDC_WIZ_BTN_EYE) {
+                g_app.m_wizard.showPasswords = !g_app.m_wizard.showPasswords;
+                g_app.m_wizard.buttons[1].text = g_app.m_wizard.showPasswords ? L"Скрыть пароли" : L"Показать пароли";
+                WPARAM ch = g_app.m_wizard.showPasswords ? 0 : L'\x25CF';
+                SendMessageW(g_app.m_wizard.editConnPw, EM_SETPASSWORDCHAR, ch, 0);
+                SendMessageW(g_app.m_wizard.editCtrlPw, EM_SETPASSWORDCHAR, ch, 0);
+                InvalidateRect(g_app.m_wizard.editConnPw, nullptr, TRUE);
+                InvalidateRect(g_app.m_wizard.editCtrlPw, nullptr, TRUE);
+            }
+        } else if (pressedTgl && relTgl) {
+            g_app.m_wizard.autoStartToggle.checked = !g_app.m_wizard.autoStartToggle.checked;
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        if (HIWORD(wParam) == EN_CHANGE) g_app.m_wizard.errorText.clear();
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_RETURN) { SubmitWizard(); return 0; }
+        if (wParam == VK_ESCAPE) { g_app.m_wizard.confirmed = false; g_app.m_wizard.active = false; return 0; }
+        return 0;
+    case WM_CLOSE:
+        g_app.m_wizard.confirmed = false;
+        g_app.m_wizard.active = false;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool RemoteDesktopApp::RunFirstTimeSetupWizard() {
+    if (m_wizard.active) return false;
+    if (!IsWindowVisible(m_hwndMain) || IsIconic(m_hwndMain)) RestoreFromTray();
+
+    UINT dpi = GetDpiForWindow(m_hwndMain);
+    auto S = [&](int v) { return (float)MulDiv(v, dpi, 96); };
+    auto Si = [&](int v) { return MulDiv(v, dpi, 96); };
+
+    int dlgW = Si(510);
+    int dlgH = Si(338);
+
+    RECT ownerRc = {};
+    GetWindowRect(m_hwndMain, &ownerRc);
+    int posX = ownerRc.left + ((ownerRc.right - ownerRc.left) - dlgW) / 2;
+    int posY = ownerRc.top  + ((ownerRc.bottom - ownerRc.top) - dlgH) / 2;
+
+    m_wizard.errorText.clear();
+    m_wizard.shakeTimer = 0.0f;
+    m_wizard.showPasswords = false;
+    m_wizard.confirmed = false;
+    m_wizard.hoveredBtnId = -1;
+    m_wizard.pressedBtnId = -1;
+    m_wizard.hoveredToggle = false;
+    m_wizard.pressedToggle = false;
+    m_wizard.trackingMouse = false;
+
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    HWND hDlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"RadminUltraRD_SetupModal", L"Мастер первичной настройки",
+        WS_POPUP | WS_CLIPCHILDREN, posX, posY, dlgW, dlgH, m_hwndMain, nullptr, hInst, nullptr);
+    if (!hDlg) return false;
+
+    ApplyWindowDarkChrome(hDlg, true);
+    m_wizard.hwnd = hDlg;
+
+    float pad = S(22);
+    float innerW = (float)dlgW - pad * 2.0f;
+    float lblW = S(210);
+    float boxW = innerW - lblW - S(8);
+    float rowH = S(34);
+    int inX = Si(10), inY = Si(7);
+
+    float y = S(104);
+    m_wizard.frames[0].label = L"Пароль подключения зрителя:";
+    m_wizard.frames[0].labelRect = D2D1::RectF(pad, y, pad + lblW, y + rowH);
+    m_wizard.frames[0].rect = D2D1::RectF(pad + lblW + S(8), y, pad + innerW, y + rowH);
+    m_wizard.editConnPw = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL,
+        (int)(pad + lblW + S(8)) + inX, (int)y + inY, (int)boxW - inX * 2, (int)rowH - inY * 2,
+        hDlg, (HMENU)(INT_PTR)IDC_WIZ_EDIT_CONN_PW, hInst, nullptr);
+    m_wizard.frames[0].hwnd = m_wizard.editConnPw;
+
+    y += S(46);
+    m_wizard.frames[1].label = L"Пароль управления сессией:";
+    m_wizard.frames[1].labelRect = D2D1::RectF(pad, y, pad + lblW, y + rowH);
+    m_wizard.frames[1].rect = D2D1::RectF(pad + lblW + S(8), y, pad + innerW, y + rowH);
+    m_wizard.editCtrlPw = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL,
+        (int)(pad + lblW + S(8)) + inX, (int)y + inY, (int)boxW - inX * 2, (int)rowH - inY * 2,
+        hDlg, (HMENU)(INT_PTR)IDC_WIZ_EDIT_CTRL_PW, hInst, nullptr);
+    m_wizard.frames[1].hwnd = m_wizard.editCtrlPw;
+
+    for (HWND he : { m_wizard.editConnPw, m_wizard.editCtrlPw }) {
+        SendMessageW(he, WM_SETFONT, (WPARAM)m_hEditFont, TRUE);
+        SendMessageW(he, EM_LIMITTEXT, 64, 0);
+        SendMessageW(he, EM_SETPASSWORDCHAR, L'\x25CF', 0);
+    }
+
+    y += S(48);
+    float tglH = S(24), trW = S(38), trH = S(20);
+    m_wizard.autoStartToggle.label = L"Запускать хост автоматически вместе с Windows";
+    m_wizard.autoStartToggle.checked = false;
+    m_wizard.autoStartToggle.knobT = 0.0f;
+    m_wizard.autoStartToggle.hitRect = D2D1::RectF(pad, y, pad + innerW, y + tglH);
+    m_wizard.autoStartToggle.trackRect = D2D1::RectF(pad, y + (tglH - trH) * 0.5f, pad + trW, y + (tglH + trH) * 0.5f);
+
+    float btnY = (float)dlgH - S(54);
+    float btnH = S(34);
+    m_wizard.buttons[0] = {
+        IDC_WIZ_BTN_SAVE,
+        D2D1::RectF((float)dlgW - pad - S(210), btnY, (float)dlgW - pad, btnY + btnH),
+        L"Сохранить в config.dat",
+        BTN_VAR_PRIMARY_GREEN,
+        true
+    };
+    m_wizard.buttons[1] = {
+        IDC_WIZ_BTN_EYE,
+        D2D1::RectF(pad, btnY, pad + S(148), btnY + btnH),
+        L"Показать пароли",
+        BTN_VAR_SECONDARY,
+        true
+    };
+
+    m_wizard.canvas.UpdateFontsForDpi(dpi);
+    m_wizard.active = true;
+
+    EnableWindow(m_hwndMain, FALSE);
+    ShowWindow(hDlg, SW_SHOW);
+    SetForegroundWindow(hDlg);
+    SetFocus(m_wizard.editConnPw);
+    m_framePacer.ResetTiming();
+
+    MSG msg = {};
+    while (m_wizard.active) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                PostQuitMessage((int)msg.wParam);
+                m_wizard.confirmed = false;
+                m_wizard.active = false;
+                break;
+            }
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB) {
+                HWND cur = GetFocus();
+                SetFocus((cur == m_wizard.editConnPw) ? m_wizard.editCtrlPw : m_wizard.editConnPw);
+                continue;
+            }
+            if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
+                (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN)) {
+                SendMessageW(hDlg, msg.message, msg.wParam, msg.lParam);
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!m_wizard.active) break;
+        float dt = 0.0f;
+        if (m_framePacer.WaitOrCheckFrameReady(true, dt)) TickAndRenderUi(dt);
+    }
+
+    if (IsWindow(m_wizard.editConnPw)) SetWindowTextW(m_wizard.editConnPw, L"");
+    if (IsWindow(m_wizard.editCtrlPw)) SetWindowTextW(m_wizard.editCtrlPw, L"");
+    EnableWindow(m_hwndMain, TRUE);
+    DestroyWindow(hDlg);
+    m_wizard.canvas.Destroy();
+    m_wizard.hwnd = nullptr;
+    m_wizard.editConnPw = nullptr;
+    m_wizard.editCtrlPw = nullptr;
+    SetForegroundWindow(m_hwndMain);
+    m_framePacer.ResetTiming();
+    return m_wizard.confirmed;
+}
+
 bool RemoteDesktopApp::RunPinModalDialog(ModalPinMode mode) {
-    if (m_modal.active) return false;
+    if (m_modal.active || m_wizard.active) return false;
     if (!IsWindowVisible(m_hwndMain) || IsIconic(m_hwndMain)) {
         RestoreFromTray();
     }
@@ -4309,8 +5886,8 @@ bool RemoteDesktopApp::RunPinModalDialog(ModalPinMode mode) {
     auto S = [&](int v) { return (float)MulDiv(v, dpi, 96); };
     auto Si = [&](int v) { return MulDiv(v, dpi, 96); };
 
-    int dlgW = Si(456);
-    int dlgH = Si(236);
+    int dlgW = Si(464);
+    int dlgH = Si(238);
 
     RECT ownerRc = {};
     GetWindowRect(m_hwndMain, &ownerRc);
@@ -4318,6 +5895,8 @@ bool RemoteDesktopApp::RunPinModalDialog(ModalPinMode mode) {
     int posY = ownerRc.top  + ((ownerRc.bottom - ownerRc.top) - dlgH) / 2;
 
     m_modal.mode = mode;
+    SecureZeroMemory(m_modal.verifiedPin.data(), m_modal.verifiedPin.size() * sizeof(wchar_t));
+    m_modal.verifiedPin.clear();
     m_modal.errorText.clear();
     m_modal.shakeTimer = 0.0f;
     m_modal.showPassword = false;
@@ -4330,7 +5909,7 @@ bool RemoteDesktopApp::RunPinModalDialog(ModalPinMode mode) {
     HWND hDlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         L"RadminUltraRD_PinModal",
-        (mode == ModalPinMode::ConfirmExitHostSession) ? L"Подтверждение выхода" : L"PIN-код сессии",
+        (mode == ModalPinMode::VerifyStartHost) ? L"Запуск хоста" : L"Подтверждение остановки хоста",
         WS_POPUP | WS_CLIPCHILDREN,
         posX, posY, dlgW, dlgH,
         m_hwndMain, nullptr, hInst, nullptr);
@@ -4359,14 +5938,15 @@ bool RemoteDesktopApp::RunPinModalDialog(ModalPinMode mode) {
 
     float btnY = (float)dlgH - S(54);
     float btnH = S(34);
-    float okW = (mode == ModalPinMode::ConfirmExitHostSession) ? S(162) : S(138);
+    bool isStart = (mode == ModalPinMode::VerifyStartHost);
+    float okW = isStart ? S(142) : S(168);
     float cancelW = S(112);
 
     m_modal.buttons[0] = {
         IDC_MODAL_BTN_OK,
         D2D1::RectF((float)dlgW - pad - okW, btnY, (float)dlgW - pad, btnY + btnH),
-        (mode == ModalPinMode::ConfirmExitHostSession) ? L"Остановить и выйти" : L"Запустить хост",
-        (mode == ModalPinMode::ConfirmExitHostSession) ? BTN_VAR_DANGER : BTN_VAR_PRIMARY_GREEN,
+        isStart ? L"Запустить хост" : ((mode == ModalPinMode::VerifyStopHost) ? L"Остановить хост" : L"Остановить и выйти"),
+        isStart ? BTN_VAR_PRIMARY_GREEN : BTN_VAR_DANGER,
         true
     };
     m_modal.buttons[1] = {
@@ -4434,11 +6014,14 @@ bool RemoteDesktopApp::RunPinModalDialog(ModalPinMode mode) {
 }
 
 void RemoteDesktopApp::HandleCloseRequest() {
-    if (m_modal.active) return;
+    if (m_modal.active || m_wizard.active) return;
 
-    if (m_serverRunning.load()) {
+    if (m_serverRunning.load() && !m_remoteServiceAttached.load()) {
+        LoadPersistentConfigIntoState();
         if (RunPinModalDialog(ModalPinMode::ConfirmExitHostSession)) {
-            StopServer();
+            SecureZeroMemory(m_modal.verifiedPin.data(), m_modal.verifiedPin.size() * sizeof(wchar_t));
+            m_modal.verifiedPin.clear();
+            StopServerInternal();
             DestroyWindow(m_hwndMain);
         }
     } else {
@@ -4561,8 +6144,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         g_app.m_hDarkListBrush  = CreateSolidBrush(RGB(15, 20, 31));
 
         HINSTANCE hInst = GetModuleHandleW(nullptr);
-        auto MakeCtrl = [&](LPCWSTR cls, LPCWSTR txt, DWORD style, int id) {
-            return CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style,
+        auto MakeCtrl = [&](LPCWSTR cls, LPCWSTR txt, DWORD style, int id, bool visible = true) {
+            return CreateWindowExW(0, cls, txt, WS_CHILD | (visible ? WS_VISIBLE : 0) | style,
                                    0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)id, hInst, nullptr);
         };
 
@@ -4570,18 +6153,29 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         DWORD compLen = _countof(compName);
         GetComputerNameW(compName, &compLen);
 
-        g_app.m_editSrvName = MakeCtrl(L"EDIT", compName, ES_AUTOHSCROLL, IDC_EDIT_SRV_NAME);
-        g_app.m_editSrvPass = MakeCtrl(L"EDIT", L"12345", ES_PASSWORD | ES_AUTOHSCROLL, IDC_EDIT_SRV_PASS);
-        g_app.m_editSrvPort = MakeCtrl(L"EDIT", L"27000", ES_NUMBER, IDC_EDIT_SRV_PORT);
+        g_app.m_editSrvName   = MakeCtrl(L"EDIT", compName, ES_AUTOHSCROLL, IDC_EDIT_SRV_NAME, true);
+        g_app.m_editSrvPass   = MakeCtrl(L"EDIT", L"12345", ES_PASSWORD | ES_AUTOHSCROLL | ES_READONLY, IDC_EDIT_SRV_PASS, true);
+        g_app.m_editSrvPort   = MakeCtrl(L"EDIT", L"27000", ES_NUMBER, IDC_EDIT_SRV_PORT, true);
 
-        g_app.m_listHosts   = MakeCtrl(L"LISTBOX", L"", WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT, IDC_LIST_HOSTS);
+        g_app.m_editSecCurPin = MakeCtrl(L"EDIT", L"", ES_PASSWORD | ES_AUTOHSCROLL, IDC_EDIT_SEC_CUR_PIN, false);
+        g_app.m_editSecConnPw = MakeCtrl(L"EDIT", L"", ES_PASSWORD | ES_AUTOHSCROLL, IDC_EDIT_SEC_CONN_PW, false);
+        g_app.m_editSecNewPin = MakeCtrl(L"EDIT", L"", ES_PASSWORD | ES_AUTOHSCROLL, IDC_EDIT_SEC_NEW_PIN, false);
+
+        for (HWND he : { g_app.m_editSrvPass, g_app.m_editSecCurPin, g_app.m_editSecConnPw, g_app.m_editSecNewPin }) {
+            SendMessageW(he, EM_SETPASSWORDCHAR, L'\x25CF', 0);
+        }
+
+        g_app.m_listHosts   = MakeCtrl(L"LISTBOX", L"", WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT, IDC_LIST_HOSTS, true);
         ApplyDarkScrollbarTheme(g_app.m_listHosts);
 
-        g_app.m_editCliIp   = MakeCtrl(L"EDIT", L"", ES_AUTOHSCROLL, IDC_EDIT_CLI_IP);
-        g_app.m_editCliPort = MakeCtrl(L"EDIT", L"27000", ES_NUMBER, IDC_EDIT_CLI_PORT);
-        g_app.m_editCliPass = MakeCtrl(L"EDIT", L"12345", ES_PASSWORD | ES_AUTOHSCROLL, IDC_EDIT_CLI_PASS);
+        g_app.m_editCliIp   = MakeCtrl(L"EDIT", L"", ES_AUTOHSCROLL, IDC_EDIT_CLI_IP, true);
+        g_app.m_editCliPort = MakeCtrl(L"EDIT", L"27000", ES_NUMBER, IDC_EDIT_CLI_PORT, true);
+        g_app.m_editCliPass = MakeCtrl(L"EDIT", L"12345", ES_PASSWORD | ES_AUTOHSCROLL, IDC_EDIT_CLI_PASS, true);
+        SendMessageW(g_app.m_editCliPass, EM_SETPASSWORDCHAR, L'\x25CF', 0);
 
         g_app.InitCanvasWidgets();
+        g_app.LoadPersistentConfigIntoState();
+        g_app.SyncUiControlsFromConfig();
         g_app.UpdateFontsForDpi(GetDpiForWindow(hwnd));
         g_app.RelayoutMainWindow();
         g_app.ShowInTray(false);
@@ -4593,8 +6187,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
         UINT dpi = GetDpiForWindow(hwnd);
-        mmi->ptMinTrackSize.x = MulDiv(820, dpi, 96);
-        mmi->ptMinTrackSize.y = MulDiv(480, dpi, 96);
+        mmi->ptMinTrackSize.x = MulDiv(860, dpi, 96);
+        mmi->ptMinTrackSize.y = MulDiv(530, dpi, 96);
         return 0;
     }
 
@@ -4678,7 +6272,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             POINT pt = {};
             GetCursorPos(&pt);
             ScreenToClient(hwnd, &pt);
-            if (g_app.HitTestMainButton(pt) != -1 || g_app.HitTestAutoMinToggle(pt)) {
+            if (g_app.HitTestMainButton(pt) != -1 || g_app.HitTestMainToggle(pt) != -1) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
@@ -4693,28 +6287,28 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         g_app.m_hoveredBtnId = g_app.HitTestMainButton(pt);
-        g_app.m_hoveredToggle = (g_app.m_hoveredBtnId == -1) && g_app.HitTestAutoMinToggle(pt);
+        g_app.m_hoveredToggleIdx = (g_app.m_hoveredBtnId == -1) ? g_app.HitTestMainToggle(pt) : -1;
         return 0;
     }
 
     case WM_MOUSELEAVE:
         g_app.m_trackingMouse = false;
         g_app.m_hoveredBtnId = -1;
-        g_app.m_hoveredToggle = false;
+        g_app.m_hoveredToggleIdx = -1;
         return 0;
 
     case WM_LBUTTONDOWN: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         int hit = g_app.HitTestMainButton(pt);
         g_app.m_hoveredBtnId = hit;
-        g_app.m_hoveredToggle = (hit == -1) && g_app.HitTestAutoMinToggle(pt);
+        g_app.m_hoveredToggleIdx = (hit == -1) ? g_app.HitTestMainToggle(pt) : -1;
         if (hit != -1) {
             g_app.m_pressedBtnId = hit;
             SetCapture(hwnd);
             return 0;
         }
-        if (g_app.m_hoveredToggle) {
-            g_app.m_pressedToggle = true;
+        if (g_app.m_hoveredToggleIdx != -1) {
+            g_app.m_pressedToggleIdx = g_app.m_hoveredToggleIdx;
             SetCapture(hwnd);
             return 0;
         }
@@ -4725,28 +6319,38 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_LBUTTONUP: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         int releaseHitBtn = g_app.HitTestMainButton(pt);
-        bool releaseHitTgl = (releaseHitBtn == -1) && g_app.HitTestAutoMinToggle(pt);
+        int releaseHitTgl = (releaseHitBtn == -1) ? g_app.HitTestMainToggle(pt) : -1;
 
         int pressedBtn = g_app.m_pressedBtnId;
-        bool pressedTgl = g_app.m_pressedToggle;
+        int pressedTgl = g_app.m_pressedToggleIdx;
         g_app.m_pressedBtnId = -1;
-        g_app.m_pressedToggle = false;
+        g_app.m_pressedToggleIdx = -1;
         g_app.m_hoveredBtnId = releaseHitBtn;
-        g_app.m_hoveredToggle = releaseHitTgl;
+        g_app.m_hoveredToggleIdx = releaseHitTgl;
         if (GetCapture() == hwnd) ReleaseCapture();
 
         if (pressedBtn != -1 && pressedBtn == releaseHitBtn) {
             g_app.OnMainCanvasButtonClick(pressedBtn);
-        } else if (pressedTgl && releaseHitTgl) {
-            g_app.m_autoMinToggle.checked = !g_app.m_autoMinToggle.checked;
-            g_app.m_autoMinimize = g_app.m_autoMinToggle.checked;
+        } else if (pressedTgl != -1 && pressedTgl == releaseHitTgl) {
+            if (pressedTgl == 0) {
+                g_app.m_autoMinToggle.checked = !g_app.m_autoMinToggle.checked;
+                g_app.m_autoMinimize = g_app.m_autoMinToggle.checked;
+            } else if (pressedTgl == 1) {
+                g_app.m_autoStartToggle.checked = !g_app.m_autoStartToggle.checked;
+                g_app.m_secStatusOk = true;
+                g_app.m_secStatusText = L"Введите текущий пароль сессии и нажмите «Сохранить и применить»";
+            } else if (pressedTgl == 2) {
+                g_app.m_hevcToggle.checked = !g_app.m_hevcToggle.checked;
+                g_app.m_secStatusOk = true;
+                g_app.m_secStatusText = L"Введите текущий пароль сессии и нажмите «Сохранить и применить»";
+            }
         }
         return 0;
     }
 
     case WM_CAPTURECHANGED:
         g_app.m_pressedBtnId = -1;
-        g_app.m_pressedToggle = false;
+        g_app.m_pressedToggleIdx = -1;
         return 0;
 
     case WM_SIZE:
@@ -4778,7 +6382,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             GetCursorPos(&pt);
             HMENU hMenu = CreatePopupMenu();
             AppendMenuW(hMenu, MF_STRING, IDM_TRAY_RESTORE, L"Развернуть панель управления");
-            if (g_app.m_serverRunning) AppendMenuW(hMenu, MF_STRING, IDM_TRAY_STOP_SRV, L"Остановить сервер");
+            if (g_app.m_serverRunning) AppendMenuW(hMenu, MF_STRING, IDM_TRAY_STOP_SRV, L"Остановить сервер (по паролю)...");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(hMenu, MF_STRING, IDM_TRAY_EXIT, L"Выход");
             SetForegroundWindow(hwnd);
@@ -4793,8 +6397,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (id == IDM_TRAY_RESTORE) {
             g_app.RestoreFromTray();
         } else if (id == IDM_TRAY_STOP_SRV) {
-            g_app.StopServer();
             g_app.RestoreFromTray();
+            g_app.RequestAuthenticatedStopServer();
         } else if (id == IDM_TRAY_EXIT) {
             g_app.HandleCloseRequest();
         } else if (id == IDC_LIST_HOSTS && code == LBN_SELCHANGE) {
@@ -4858,7 +6462,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         RemoveClipboardFormatListener(hwnd);
         g_app.RemoveTrayIcon();
         g_app.DisconnectClient();
-        g_app.StopServer();
+        g_app.StopServerInternal();
+        g_app.StopIpcPipeServer();
         g_app.m_mainCanvas.Destroy();
         if (g_app.m_hEditFont) DeleteObject(g_app.m_hEditFont);
         if (g_app.m_hListFont) DeleteObject(g_app.m_hListFont);
@@ -4871,7 +6476,93 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
+// ============================================================================
+// РЕЖИМ СЛУЖБЫ WINDOWS (--service) И ТОЧКА ВХОДА ПРИЛОЖЕНИЯ
+// ============================================================================
+static SERVICE_STATUS_HANDLE g_hSvcStatus = nullptr;
+static SERVICE_STATUS        g_svcStatus  = {};
+
+static void ReportWindowsServiceStatus(DWORD currentState, DWORD win32ExitCode = NO_ERROR, DWORD waitHint = 0) {
+    static DWORD s_checkPoint = 1;
+    g_svcStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svcStatus.dwCurrentState = currentState;
+    g_svcStatus.dwWin32ExitCode = win32ExitCode;
+    g_svcStatus.dwWaitHint = waitHint;
+    if (currentState == SERVICE_START_PENDING) {
+        g_svcStatus.dwControlsAccepted = 0;
+    } else {
+        g_svcStatus.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    }
+    g_svcStatus.dwCheckPoint = (currentState == SERVICE_RUNNING || currentState == SERVICE_STOPPED) ? 0 : s_checkPoint++;
+    if (g_hSvcStatus) SetServiceStatus(g_hSvcStatus, &g_svcStatus);
+}
+
+static DWORD WINAPI WindowsServiceCtrlHandler(DWORD dwControl, DWORD, LPVOID, LPVOID) {
+    switch (dwControl) {
+    case SERVICE_CONTROL_STOP:
+    case SERVICE_CONTROL_SHUTDOWN:
+        ReportWindowsServiceStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
+        if (g_app.m_hServiceStopEvent) SetEvent(g_app.m_hServiceStopEvent);
+        return NO_ERROR;
+    case SERVICE_CONTROL_INTERROGATE:
+        return NO_ERROR;
+    default:
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+}
+
+static void WINAPI WindowsServiceMain(DWORD, LPWSTR*) {
+    g_hSvcStatus = RegisterServiceCtrlHandlerExW(SERVICE_INTERNAL_W, WindowsServiceCtrlHandler, nullptr);
+    if (!g_hSvcStatus) return;
+
+    ReportWindowsServiceStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
+    DisableBackgroundPowerThrottling();
+
+    WSADATA wsa = {};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    MFStartup(MF_VERSION);
+
+    g_app.m_runningAsService = true;
+    g_app.m_hServiceStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_app.LoadPersistentConfigIntoState();
+    g_app.StartIpcPipeServer();
+    g_app.StartServerUnattended();
+
+    ReportWindowsServiceStatus(SERVICE_RUNNING);
+
+    WaitForSingleObject(g_app.m_hServiceStopEvent, INFINITE);
+
+    g_app.StopServerInternal();
+    g_app.StopIpcPipeServer();
+    CloseHandle(g_app.m_hServiceStopEvent);
+    g_app.m_hServiceStopEvent = nullptr;
+
+    timeEndPeriod(1);
+    MFShutdown();
+    CoUninitialize();
+    WSACleanup();
+
+    ReportWindowsServiceStatus(SERVICE_STOPPED);
+}
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) {
+    std::wstring cmdArgs = lpCmdLine ? lpCmdLine : L"";
+    if (cmdArgs.find(L"--configure-service") != std::wstring::npos) {
+        bool enableAuto = (cmdArgs.find(L"auto") != std::wstring::npos);
+        return ServiceManagerHelper::ConfigureServiceInScm(enableAuto) ? 0 : 1;
+    }
+    if (cmdArgs.find(L"--service") != std::wstring::npos) {
+        wchar_t svcNameBuf[64] = {};
+        wcscpy_s(svcNameBuf, SERVICE_INTERNAL_W);
+        SERVICE_TABLE_ENTRYW dispatchTable[] = {
+            { svcNameBuf, WindowsServiceMain },
+            { nullptr, nullptr }
+        };
+        StartServiceCtrlDispatcherW(dispatchTable);
+        return 0;
+    }
+
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     DisableBackgroundPowerThrottling();
 
@@ -4900,6 +6591,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     wcModal.lpszClassName = L"RadminUltraRD_PinModal";
     RegisterClassExW(&wcModal);
 
+    WNDCLASSEXW wcWizard = { sizeof(WNDCLASSEXW) };
+    wcWizard.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;
+    wcWizard.lpfnWndProc = WizardModalWndProc;
+    wcWizard.hInstance = hInstance;
+    wcWizard.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcWizard.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wcWizard.hbrBackground = nullptr;
+    wcWizard.lpszClassName = L"RadminUltraRD_SetupModal";
+    RegisterClassExW(&wcWizard);
+
     WNDCLASSEXW wcViewer = { sizeof(WNDCLASSEXW) };
     wcViewer.style = CS_HREDRAW | CS_VREDRAW;
     wcViewer.lpfnWndProc = ViewerWndProc;
@@ -4916,8 +6617,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     int screenH = workArea.bottom - workArea.top;
 
     UINT dpi = GetDpiForSystem();
-    int initW = std::min(screenW - 40, MulDiv(980, dpi, 96));
-    int initH = std::min(screenH - 40, MulDiv(540, dpi, 96));
+    int initW = std::min(screenW - 40, MulDiv(1010, dpi, 96));
+    int initH = std::min(screenH - 40, MulDiv(590, dpi, 96));
     int initX = workArea.left + (screenW - initW) / 2;
     int initY = workArea.top + (screenH - initH) / 2;
 
@@ -4929,7 +6630,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
 
     HWND hwndMain = CreateWindowExW(
         0, L"RadminUltraRD_Main",
-        L"Radmin Ultra RD — Remote Desktop & File Transfer",
+        L"Radmin Ultra RD — Zero-Copy Remote Desktop & KVM Host",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         initX, initY, initW, initH,
         nullptr, nullptr, hInstance, nullptr);
@@ -4940,8 +6641,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     ShowWindow(hwndMain, nCmdShow);
     UpdateWindow(hwndMain);
 
-    HWND tabOrder[] = {
-        g_app.m_editSrvName, g_app.m_editSrvPass, g_app.m_editSrvPort,
+    // Первый запуск: если зашифрованный DPAPI config.dat отсутствует — открываем Мастер настройки
+    if (!DpapiConfigStore::ConfigExists()) {
+        g_app.RunFirstTimeSetupWizard();
+    } else {
+        g_app.LoadPersistentConfigIntoState();
+        g_app.SyncUiControlsFromConfig();
+    }
+
+    // Подключение к запущенной службе по IPC или автоматический старт хоста при включённом автозапуске
+    g_app.PollExternalServiceStatusIfNeeded();
+    if (!g_app.m_remoteServiceAttached.load() && g_app.m_configLoaded && g_app.m_config.autoStartWithWindows != 0) {
+        g_app.StartServerUnattended();
+    }
+
+    HWND tabOrderStream[] = {
+        g_app.m_editSrvName, g_app.m_editSrvPort,
+        g_app.m_listHosts, g_app.m_editCliIp, g_app.m_editCliPort, g_app.m_editCliPass
+    };
+    HWND tabOrderSec[] = {
+        g_app.m_editSecCurPin, g_app.m_editSecConnPw, g_app.m_editSecNewPin,
         g_app.m_listHosts, g_app.m_editCliIp, g_app.m_editCliPort, g_app.m_editCliPass
     };
 
@@ -4955,11 +6674,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
             }
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB) {
                 HWND cur = GetFocus();
-                for (int i = 0; i < (int)_countof(tabOrder); ++i) {
-                    if (cur == tabOrder[i]) {
+                HWND* order = (g_app.m_hostActiveTab == 0) ? tabOrderStream : tabOrderSec;
+                int count = (g_app.m_hostActiveTab == 0) ? (int)_countof(tabOrderStream) : (int)_countof(tabOrderSec);
+                for (int i = 0; i < count; ++i) {
+                    if (cur == order[i]) {
                         int step = (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
-                        int next = (i + step + (int)_countof(tabOrder)) % (int)_countof(tabOrder);
-                        SetFocus(tabOrder[next]);
+                        int next = (i + step + count) % count;
+                        SetFocus(order[next]);
                         cur = nullptr;
                         break;
                     }
