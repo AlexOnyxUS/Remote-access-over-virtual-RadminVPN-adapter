@@ -1,7 +1,6 @@
 // ============================================================================
 // RadminUltraRD.cpp — Ultra-Low Latency Remote Desktop (Host + Client + Files)
 // Компиляция (x64 Native Tools Command Prompt for VS 2022+):
-// cl.exe /O2 /Oi /EHsc /std:c++20 /utf-8 /DUNICODE /D_UNICODE C:\Users\listf\Desktop\RadminUltraRD.cpp /link /SUBSYSTEM:WINDOWS /OUT:C:\Users\listf\Desktop\RadminUltraRD.exe
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
